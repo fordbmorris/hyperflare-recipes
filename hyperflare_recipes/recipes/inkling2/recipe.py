@@ -27,7 +27,8 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         speculative_fixed_width=speculation.fixed_width, speculative_token_capacity=plan.speculative_token_capacity,
         speculative_graph_budget=speculation.graph_budget or 64,
         draft_head_quantization=speculation.draft_head_quantization,
-        markov_head_quantization=speculation.markov_head_quantization)
+        markov_head_quantization=speculation.markov_head_quantization,
+        vocabulary_parallel_sampling=speculation.vocabulary_parallel_sampling)
     config = PreparationConfig(
         prompt_logprobs=plan.prompt_logprobs, compile_workers=plan.compile_workers,
         native_dense_activations=plan.native_dense_activations,
@@ -68,6 +69,7 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     context=1048576, page_tokens=128, concurrency=8, max_concurrency=32, prefill_chunk=4096,
     speculation=Speculation(draft_tokens=7, token_capacity=128, packed_verification=True, graph_budget=64),
     max_draft_tokens=7, max_images=4, image_bytes=32 << 20, verification_rows=0, language_model_only=True,
+    vocabulary_parallel_world_sizes=(4,),
     ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
 
@@ -81,6 +83,7 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     speculation=Speculation(draft_tokens=7, token_capacity=64, packed_verification=True, graph_budget=64),
     draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("nvfp4",),
     online_mxfp8=False, online_mxfp8_scope="all", online_mxfp8_scopes=("all",),
+    vocabulary_parallel_world_sizes=(),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),

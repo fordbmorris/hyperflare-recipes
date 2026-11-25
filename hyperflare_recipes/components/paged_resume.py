@@ -32,9 +32,13 @@ class PreparedResume:
         activation_mode="a16",
         logits_dtype=torch.bfloat16,
         workspace=None,
+        vocabulary_parallel=False,
+        sampling_runtime=None,
+        logprob_runtime=None,
     ):
         if logits_dtype not in (torch.bfloat16, torch.float32):
             raise ValueError("resume logits require BF16 or FP32 storage")
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.state = PreparedResumeState(
             requests,
             pool.last_hidden,
@@ -54,9 +58,10 @@ class PreparedResume:
         )
         def empty(shape):
             return torch.empty(shape, dtype=logits_dtype, device=pool.backing.device)
-        self.local_logits = empty((rows, weights.head.shape[0] if isinstance(weights.head, torch.Tensor)
-                                   else weights.head.out_features))
-        self.logits = empty((rows, requests.vocab_size))
+        local_columns = (weights.head.shape[0] if isinstance(weights.head, torch.Tensor)
+                         else weights.head.out_features)
+        self.local_logits = empty((rows, local_columns))
+        self.logits = self.local_logits if self.vocabulary_parallel else empty((rows, requests.vocab_size))
         self.projection = PreparedVocabularyProjection(
             self.state.hidden,
             weights.head,
@@ -68,6 +73,7 @@ class PreparedResume:
             name=name + ".head",
             activation_mode=activation_mode,
             workspace=workspace,
+            gather=not self.vocabulary_parallel,
         ).functional(session=session)
         args = (
             requests,
@@ -78,15 +84,30 @@ class PreparedResume:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(self.logits, *args)
-        self.completion.prepare()
-        self.completion.prepare_broadcast(runtime=vocabulary_runtime, session=session,
-            coordinator=coordinator, name=name + ".sampling")
+        if self.vocabulary_parallel:
+            from .vocabulary_sampling import PreparedVocabularyParallelSampling
+
+            self.completion = PreparedVocabularyParallelSampling(
+                self.local_logits,
+                *args,
+                start=weights.shard.rank * local_columns,
+                runtime=sampling_runtime,
+                logprob_runtime=logprob_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=name + ".sampling",
+            )
+            self.completion.prepare()
+        else:
+            self.completion = PreparedSampling(self.logits, *args)
+            self.completion.prepare()
+            self.completion.prepare_broadcast(runtime=vocabulary_runtime, session=session,
+                coordinator=coordinator, name=name + ".sampling")
         self.completion.functional(session=session)
         self.validation.functional(session=session)
         self.state.functional()
         self.local_logits = self.logits = None
-        self.compilation_variant = "sample"
+        self.compilation_variant = "vocabulary_parallel_sample" if self.vocabulary_parallel else "sample"
 
     def __call__(self):
         validation, present = self.state.validate()
