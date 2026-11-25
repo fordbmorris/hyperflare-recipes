@@ -85,10 +85,6 @@ class PreparedResidualMix:
                                        (self.tokens, 1, 1), NORMALIZE=True, **self.options).compiled
         self.unnormalized = None
 
-    def __getstate__(self):
-        # Eager Triton CompiledKernel handles are not used by AOT compiled graphs and hold unpicklable metadata.
-        return {k: v for k, v in self.__dict__.items() if k not in ("compiled", "unnormalized")}
-
     def _arguments(self, sources, outputs, addend):
         return (sources + (sources[0],) * (9 - self.sources) + (self.queries,) + outputs
                 + (outputs[0],) * (3 - self.streams) + (addend,)
