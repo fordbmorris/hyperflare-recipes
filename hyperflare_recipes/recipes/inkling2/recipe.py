@@ -42,6 +42,7 @@ def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_
         retain_graphs=retain_graphs, kernel_cache=kernel_cache,
         drafting=speculation is not None, vision=plan.recipe.max_images > 0 and not plan.language_model_only,
         mtp_only=speculation is not None and speculation.mtp_only,
+        online_mxfp8=plan.online_mxfp8, online_mxfp8_scope=plan.online_mxfp8_scope,
         benchmark_selection=plan.benchmark_selection, **drafting)
     if plan.world_size == 1:
         return prepare_rank(snapshot, config, rank=0, group=None, progress=progress, core_storage=core_storage)
@@ -58,6 +59,9 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     sampling_defaults=SAMPLING_DEFAULTS,
     # Proposal-only copies: the block's vocabulary head, and the recurrent correction head as row-scaled E4M3.
     draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("fp8",),
+    # Online MXFP8 converts DSpark's qkv, output, and recurrent context projections (`dspark` scope only;
+    # target attention and vocabulary shards retain checkpoint BF16).
+    online_mxfp8=True, online_mxfp8_scope="dspark", online_mxfp8_scopes=("dspark", "all"),
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
         device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),
@@ -76,6 +80,7 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     sampling_defaults=MINI_SAMPLING_DEFAULTS, max_concurrency=8, prefill_chunk=8192,
     speculation=Speculation(draft_tokens=7, token_capacity=64, packed_verification=True, graph_budget=64),
     draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("nvfp4",),
+    online_mxfp8=False, online_mxfp8_scope="all", online_mxfp8_scopes=("all",),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),

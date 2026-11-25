@@ -65,6 +65,10 @@ class PreparationConfig(BasePreparationConfig):
     speculative_graph_budget: int = 64
     draft_head_quantization: str | None = None
     markov_head_quantization: str | None = None
+    # Stores DSpark's qkv, attention output, and recurrent context projections as MXFP8 when `online_mxfp8`
+    # is enabled with scope `dspark`; target attention and vocabulary head retain BF16.
+    online_mxfp8: bool = False
+    online_mxfp8_scope: str = "all"
     benchmark_selection: object | None = None
 
     def __post_init__(self):
@@ -100,6 +104,16 @@ class PreparationConfig(BasePreparationConfig):
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and (
                 not self.drafting or self.draft_tokens < 1):
             raise ValueError("DSpark proposal head quantization requires drafting with positive draft depth")
+        if type(self.online_mxfp8) is not bool:
+            raise ValueError("Inkling 2 online MXFP8 conversion must be a boolean")
+        if self.online_mxfp8_scope not in ("dspark", "all"):
+            raise ValueError("Inkling 2 online MXFP8 scope must be dspark or all")
+        if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
+            raise ValueError("Inkling 2 online MXFP8 scope requires online MXFP8 conversion")
+        if self.online_mxfp8 and self.online_mxfp8_scope != "dspark":
+            raise ValueError("Inkling 2 online MXFP8 currently supports scope dspark only (target attention remains BF16)")
+        if self.online_mxfp8 and (not self.drafting or self.draft_tokens < 1):
+            raise ValueError("Inkling 2 dspark online MXFP8 requires drafting with positive draft depth")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         object.__setattr__(self, "image_concurrency", image_capacity(self.max_active, self.image_concurrency) if self.vision else 0)
@@ -219,7 +233,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
-                                    markov_head_quantization=config.markov_head_quantization)
+                                    markov_head_quantization=config.markov_head_quantization,
+                                    dspark_online_mxfp8=config.online_mxfp8 and config.online_mxfp8_scope == "dspark")
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -267,6 +282,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             identity_payload["draft_head_quantization"] = config.draft_head_quantization
         if config.markov_head_quantization is not None:
             identity_payload["markov_head_quantization"] = config.markov_head_quantization
+        if config.online_mxfp8:
+            identity_payload["online_mxfp8"] = True
+            identity_payload["online_mxfp8_scope"] = config.online_mxfp8_scope
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -414,7 +432,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         reserved_tensor_bytes=torch.cuda.memory_reserved(device), headroom_bytes=config.headroom_bytes,
         tuning=tuning, compiled_decoder=config.compile_decoder,
         draft_head_quantization=config.draft_head_quantization,
-        markov_head_quantization=config.markov_head_quantization)
+        markov_head_quantization=config.markov_head_quantization,
+        online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope)
     # Each decoder layer's weights form one stable payload; vocabulary shards, norms and the output query share misc.
     components = ("embedding", "embedding_norm", "final_norm", "output_query", "unembedding", "draft", "vision")
     if weights.cross_pass_queries_t is not None:

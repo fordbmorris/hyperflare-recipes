@@ -79,7 +79,11 @@ class ModelWeights:
 
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, markov_head_quantization=None, dspark_online_mxfp8=False):
+        """Load target and optional draft weights; `dspark_online_mxfp8=True` converts DSpark
+        attention and recurrent-context projections only while preserving target BF16 weights."""
+        if type(dspark_online_mxfp8) is not bool:
+            raise ValueError("DSpark online MXFP8 conversion must be a boolean")
         before = torch.cuda.memory_allocated(device)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
@@ -119,7 +123,8 @@ class ModelWeights:
             from .dspark_weights import DraftWeights
             draft = DraftWeights.load(manifest.snapshot, c, device, shard, target_head=head, progress=progress,
                                       draft_head_quantization=draft_head_quantization,
-                                      markov_head_quantization=markov_head_quantization)
+                                      markov_head_quantization=markov_head_quantization,
+                                      online_mxfp8=dspark_online_mxfp8)
         cross_pass_queries_t = None
         if c.text.loop is not None and count >= c.text.loop.core_end:
             core = range(c.text.loop.core_start, c.text.loop.core_end)

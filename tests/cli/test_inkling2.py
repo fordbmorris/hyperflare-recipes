@@ -177,9 +177,58 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     (dict(markov_head_quantization="mxfp8"), "Markov head quantization"),
     (dict(draft_head_quantization="nvfp4", drafting=False), "positive draft depth"),
     (dict(markov_head_quantization="fp8", speculative_widths=(1,)), "positive draft depth"),
+    (dict(online_mxfp8="dspark"), "online MXFP8 conversion must be a boolean"),
+    (dict(online_mxfp8_scope="dspark"), "requires online MXFP8"),
+    (dict(online_mxfp8=True, online_mxfp8_scope="all"), "scope dspark only"),
+    (dict(online_mxfp8=True, online_mxfp8_scope="dspark", drafting=False), "positive draft depth"),
+    (dict(online_mxfp8=True, online_mxfp8_scope="dspark", speculative_widths=(1,)), "positive draft depth"),
 ])
 def test_inkling_preparation_config_validates_proposal_head_formats(arguments, message):
     from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
 
     with pytest.raises(ValueError, match=message):
         PreparationConfig(**arguments)
+
+
+@pytest.mark.parametrize("online,scope,expected_scope", [
+    (False, None, "all"),
+    (True, None, "dspark"),
+    (True, "dspark", "dspark"),
+])
+def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypatch, tmp_path, online, scope, expected_scope):
+    from ignition import planning
+    from hyperflare_recipes.recipes.inkling2 import bootstrap
+
+    assert RECIPE.online_mxfp8
+    assert (RECIPE.online_mxfp8_scope, RECIPE.online_mxfp8_scopes) == ("dspark", ("dspark", "all"))
+    assert not MINI_RECIPE.online_mxfp8
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    argv = ["export", model.checkpoint.alias,
+            *(["--online-mxfp8"] if online else []),
+            *(["--online-mxfp8-scope", scope] if scope is not None else [])]
+    args = _parser().parse_args(argv)
+    devices = tuple(gpu(i, 95) for i in range(4))
+    plan = planning.plan(RECIPE, model.checkpoint, devices, selected=(0, 1, 2, 3), concurrency=8, reserve_bytes=0,
+                         speculation=RECIPE.speculation, online_mxfp8=args.online_mxfp8,
+                         online_mxfp8_scope=args.online_mxfp8_scope)
+    assert plan.online_mxfp8 is online
+    assert plan.online_mxfp8_scope == expected_scope
+    assert plan.to_dict()["online_mxfp8"] is online
+    assert plan.to_dict()["online_mxfp8_scope"] == expected_scope
+
+    captured = []
+    configuration = bootstrap.PreparationConfig
+
+    class ConfigurationCaptured(Exception):
+        pass
+
+    def capture_config(**kwargs):
+        captured.append(configuration(**kwargs))
+        raise ConfigurationCaptured
+
+    monkeypatch.setattr(bootstrap, "PreparationConfig", capture_config)
+    with pytest.raises(ConfigurationCaptured):
+        RECIPE.prepare(tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None)
+    config = captured.pop()
+    assert config.online_mxfp8 is online
+    assert config.online_mxfp8_scope == expected_scope

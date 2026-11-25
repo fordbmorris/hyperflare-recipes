@@ -1,7 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 Flare community contributors
 # SPDX-License-Identifier: Apache-2.0
 
-"""Checkpoint-preserving tensor partitions for Inkling2's dense DSpark decoder."""
+"""Tensor partitions for Inkling2's dense DSpark decoder and optional quantized weights.
+
+The query/key/value and attention output projections and the recurrent head's context projection
+keep the sidecar's BF16 weights, or hold them as MXFP8 (`DraftWeights.load` with `online_mxfp8`).
+The key/value projection of accepted target taps keeps BF16.
+"""
 
 from dataclasses import dataclass
 from functools import cached_property
@@ -10,7 +15,7 @@ from pathlib import Path
 
 import torch
 
-from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights
+from hyperflare_recipes.components.weights import DirectWeightLoader, MLPWeights, quantize_bf16_linear_as_mxfp8
 from ignition.preparation.checkpoint import IndexedCheckpoint, _read_header
 from ignition.preparation.persistent import persistent_copy, persistent_empty
 from ignition.preparation.rebuild_manifest import weight_container
@@ -64,9 +69,16 @@ class DraftCheckpoint(IndexedCheckpoint):
 @weight_container(('qkv', 'context_kv', 'output', 'query_norm', 'key_norm', 'context_key_norm', 'context_norm', 'input_norm', 'post_attention_norm', 'mlp'))
 @dataclass(frozen=True)
 class DraftLayerWeights:
-    qkv: torch.Tensor
+    """One rank's tensors of one draft layer.
+
+    `qkv` fuses this rank's query, key and value rows and `output` holds the columns of this rank's
+    heads: BF16 tensors, or b12x MXFP8 weights under online conversion. `context_kv` holds this
+    rank's key and value rows for accepted target taps as BF16.
+    """
+
+    qkv: object
     context_kv: torch.Tensor
-    output: torch.Tensor
+    output: object
     query_norm: torch.Tensor
     key_norm: torch.Tensor
     context_key_norm: torch.Tensor
@@ -81,7 +93,8 @@ class DraftLayerWeights:
 class RecurrentWeights:
     embedding: torch.Tensor
     state_weight: torch.Tensor
-    context_weight: torch.Tensor
+    # Columns for the draft hidden state and the target context: BF16, or MXFP8 under online conversion.
+    context_weight: object
     bias: torch.Tensor
     # Vocabulary rows by recurrent rank: BF16, packed NVFP4, or row-scaled E4M3 when quantized.
     head: object
@@ -128,7 +141,15 @@ class DraftWeights:
 
     @classmethod
     def load(cls, snapshot, config, device, shard, *, target_head, progress=None,
-             draft_head_quantization=None, markov_head_quantization=None):
+             draft_head_quantization=None, markov_head_quantization=None, online_mxfp8=False):
+        """Load one rank's drafter and derive its optional quantized projections from checkpoint values.
+
+        `online_mxfp8` stores each layer's fused query/key/value projection and attention output
+        projection, and the recurrent head's context projection, as MXFP8 with one power-of-two
+        scale per 32 input columns of each output row. Each layer's key/value projection of
+        accepted target taps, the recurrent state projection, embeddings, norms, MXFP8 feed-forward
+        weights and proposal heads keep their precision.
+        """
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {draft_head_quantization!r}")
         if markov_head_quantization not in (None, "fp8", "nvfp4"):
@@ -141,6 +162,10 @@ class DraftWeights:
         q_rows = shard.partition(d.heads * d.head_dim, alignment=d.head_dim)
         kv_rows = shard.partition(d.kv_heads * d.head_dim, alignment=d.head_dim)
         intermediate = shard.partition(d.text["intermediate_size"], alignment=32)
+
+        def stored(weight):
+            return quantize_bf16_linear_as_mxfp8(weight, retain_scale_rows=False) if online_mxfp8 else weight
+
         with DraftWeightLoader(manifest, device, progress=progress, progress_label="Load DSpark weights") as loader:
             loader.quantization
 
@@ -154,11 +179,11 @@ class DraftWeights:
             for index in range(d.layers):
                 prefix = f"layers.{index}"
                 attention = prefix + ".self_attn."
-                qkv = loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
-                    row_ranges=(q_rows, kv_rows, kv_rows))
+                qkv = stored(loader.load_linear_group(tuple(attention + role + "_proj" for role in ("q", "k", "v")),
+                    row_ranges=(q_rows, kv_rows, kv_rows), temporary=online_mxfp8))
                 context = loader.load_linear_group(tuple(attention + role + "_proj_ctx" for role in ("k", "v")),
                     row_ranges=(kv_rows, kv_rows))
-                output = loader.load_linear(attention + "o_proj", columns=q_rows)
+                output = stored(loader.load_linear(attention + "o_proj", columns=q_rows, temporary=online_mxfp8))
                 mlp = MLPWeights(loader.load_linear_group(tuple(prefix + ".mlp." + role + "_proj" for role in ("gate", "up")),
                     row_ranges=(intermediate, intermediate)),
                     loader.load_linear(prefix + ".mlp.down_proj", columns=intermediate))
@@ -193,8 +218,10 @@ class DraftWeights:
                 folded = head
                 head = nvfp4_draft_head(folded)
                 del folded
+            context_weight = state[:, 2 * rank:].contiguous()
             recurrent = RecurrentWeights(embedding, persistent_copy(state[:, :2 * rank].contiguous()),
-                persistent_copy(state[:, 2 * rank:].contiguous()), persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
+                stored(context_weight) if online_mxfp8 else persistent_copy(context_weight),
+                persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
                 head, head_bias, vector("markov_head.dflare_norm.weight", hidden))
             draft_head = None
             if draft_head_quantization is not None:
