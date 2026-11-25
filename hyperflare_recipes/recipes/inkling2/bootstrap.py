@@ -41,7 +41,15 @@ from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, SHARDED_PREFILL_ROWS, Scratch
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
+from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
+
+
+def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
+    """Select chunk capacities that split into non-terminal prefill and terminal_prefill graphs."""
+    if not has_terminal_op or not prefill_capacities or prefill_capacities[-1] < 512:
+        return ()
+    return (prefill_capacities[-1],)
 
 
 @dataclass(frozen=True)
@@ -320,6 +328,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             frame_index=frame, submission_sequence=sequence, **completion.buffers())
     forwards, signatures = {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
+    terminal_capacities = _terminal_prefill_capacities(
+        prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
+    )
     examples = {}
     prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
     decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
@@ -344,20 +355,29 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             suffix = "-no-mtp" if config.drafting and not enabled else ""
             for mode, sizes in (("prefill", reversed(prefills)), ("decode", () if enabled else reversed(batches))):
                 for capacity in sizes:
-                    rows = 1 if mode == "prefill" else capacity
-                    name = f"{mode}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = Metadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decode_storage
-                    decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                        mode=mode, session=session, workspace=arena, name=name,
-                        sharded_prefill_rows=config.sharded_prefill_rows, **collectives)
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
-                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=speculation.forwards.context if enabled else None)
-                    fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
-                    add(name, forward, mode, rows, capacity if mode == "prefill" else 1, fields, enabled)
+                    variants = (
+                        (("prefill", False), ("terminal_prefill", True))
+                        if mode == "prefill" and capacity in terminal_capacities
+                        else ((mode, True),)
+                    )
+                    for graph_kind, sample in variants:
+                        rows = 1 if mode == "prefill" else capacity
+                        name = f"{graph_kind}{capacity}" + (suffix if mode == "prefill" else "")
+                        m = Metadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decode_storage
+                        decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
+                            mode=mode, session=session, workspace=arena, name=name,
+                            sharded_prefill_rows=config.sharded_prefill_rows, sample=sample, **collectives)
+                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
+                            validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
+                        # Retain DSpark prefill context absorption on non-terminal chunks so draft layer 2's
+                        # global KV cache and local KV rings stay complete at every prefix checkpoint cut.
+                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
+                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                            context_factory=speculation.forwards.context if enabled else None,
+                            sample=sample, absorb_context=enabled)
+                        fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
+                        add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
@@ -409,7 +429,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         pool=graph_pool, collective=runtime, coordinator=coordinator, compile_decoder=config.compile_decoder,
         progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
         materialize=pool.clear_for_preparation, warmup_storage=core_storage,
-        compile_kinds=("prefill", "decode", "resume", "init", "restore", "snapshot", "speculative", "vision"))
+        compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "init", "restore", "snapshot", "speculative", "vision"))
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
@@ -431,7 +451,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         preparation_state_bytes=int(pool.memory_capacity[0].item()) * layout.row_bytes, pages=pages,
         page_bytes=page_bytes, page_tokens=PAGE_TOKENS, kv_bytes=pages * page_bytes, kv_dtype="float8_e4m3fn",
         operator_scratch_bytes=arena.nbytes, graph_buffer_bytes=0, private_buffer_bytes=0, graphs=len(graphs),
-        prefill_capacities=prefills, free_device_bytes=free, total_device_bytes=total,
+        prefill_capacities=prefills, terminal_prefill_capacities=terminal_capacities, free_device_bytes=free, total_device_bytes=total,
         allocated_tensor_bytes=torch.cuda.memory_allocated(device),
         reserved_tensor_bytes=torch.cuda.memory_reserved(device), headroom_bytes=config.headroom_bytes,
         tuning=tuning, compiled_decoder=config.compile_decoder,

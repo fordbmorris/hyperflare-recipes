@@ -202,23 +202,27 @@ class PreparedStack:
     """The decoder layers and the final mixture: normalized embedding rows to final normalized rows and drafter taps.
 
     With `rows`, the residual state holds this rank's row shard of the chunk; the taps and the final
-    rows are gathered, so callers receive every row either way.
+    rows are gathered, so callers receive every row either way. When `need_output` is False and no
+    drafter taps are requested, the final residual mixture and its row gather are omitted.
     """
 
     def __init__(self, weights, pool, metadata, reduction, reduction_dtype, *, mode, tokens, session, workspace,
-                 name, examples=None, rows=None, route_gather=None):
+                 name, examples=None, rows=None, route_gather=None, need_output=True):
         text = weights.config.text
         self.mode, self.rows = mode, rows
         self.taps = weights.config.draft.taps if weights.draft is not None else ()
+        self.need_output = bool(need_output) or bool(self.taps)
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, reduction, reduction_dtype, mode=mode,
             tokens=tokens, session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
             rows=rows, route_gather=route_gather)
             for index, layer in enumerate(weights.layers)]
-        source = declaration_tensor(examples, "inkling.decoder.embedded",
-            (tokens if rows is None else rows.shards.rows, text.hidden), torch.bfloat16, weights.final_norm.device)
-        self.output_mix = PreparedResidualMix(source, weights.output_query, (weights.final_norm,),
-            sources=(len(weights.layers) + text.residual_block - 1) // text.residual_block + 1,
-            eps=text.eps, session=session, name=name + ".output_mix", examples=examples)
+        self.output_mix = None
+        if self.need_output:
+            source = declaration_tensor(examples, "inkling.decoder.embedded",
+                (tokens if rows is None else rows.shards.rows, text.hidden), torch.bfloat16, weights.final_norm.device)
+            self.output_mix = PreparedResidualMix(source, weights.output_query, (weights.final_norm,),
+                sources=(len(weights.layers) + text.residual_block - 1) // text.residual_block + 1,
+                eps=text.eps, session=session, name=name + ".output_mix", examples=examples)
 
     def __call__(self, hidden, metadata):
         rows, shard = self.rows, None
@@ -236,6 +240,8 @@ class PreparedStack:
             if self.mode == "verify":
                 records.append(record)
             del record
+        if not self.need_output:
+            return None, taps, records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
         if rows is not None:
             normalized = rows.gather(normalized)
@@ -247,10 +253,13 @@ class PreparedStack:
 class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
-                 vocabulary_parallel=False, sharded_prefill_rows=SHARDED_PREFILL_ROWS, **kwargs):
+                 vocabulary_parallel=False, sharded_prefill_rows=SHARDED_PREFILL_ROWS, sample=True, **kwargs):
         del tables, kwargs
+        if not sample and mode != "prefill":
+            raise ValueError("non-sampling decoders require prefill")
         self.weights, self.pool, self.mode, self.scratch = weights, pool, mode, scratch
         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
+        self.sample = bool(sample)
         text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
         device = weights.embedding.device
         examples = {} if examples is None else examples
@@ -271,16 +280,20 @@ class PreparedDecoder:
                                        name=name + ".rows", **collectives)
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
         self.stack = PreparedStack(weights, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
-            session=session, workspace=workspace, name=name, examples=examples, rows=rows, route_gather=route_gather)
+            session=session, workspace=workspace, name=name, examples=examples, rows=rows, route_gather=route_gather,
+            need_output=self.sample)
         self.layers = self.stack.layers
-        self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
-                                     session=session, name=name + ".logits", examples=examples)
-        local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
-        gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
-        self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
-            runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-            name=name + ".logit_gather").functional(session=session)
-        self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
+        if self.sample:
+            self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
+                                         session=session, name=name + ".logits", examples=examples)
+            local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
+            gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
+            self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
+                runtime=vocabulary_runtime, coordinator=coordinator, session=session,
+                name=name + ".logit_gather").functional(session=session)
+            self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
+        else:
+            self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
         self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
                           if weights.draft is not None else None)
@@ -301,10 +314,12 @@ class PreparedDecoder:
             self.vision_state.inject(m, hidden)
         hidden = torch.where((m.positions >= 0)[:, None], hidden, 0)
         normalized, taps, records = self.stack(hidden, m)
+        auxiliary = torch.stack(taps, dim=1) if taps else None
+        if not self.sample:
+            return None, None, auxiliary, tuple(records)
         sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         logits = local if self.vocabulary_parallel else self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
-        auxiliary = torch.stack(taps, dim=1) if taps else None
         return sampled_hidden, logits, auxiliary, tuple(records)
 
     def commit(self, counts, records, metadata):
