@@ -56,6 +56,8 @@ def usage(prepared):
 
 RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
     sampling_defaults=SAMPLING_DEFAULTS,
+    # Proposal-only copies: the block's vocabulary head, and the recurrent correction head as row-scaled E4M3.
+    draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("fp8",),
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
         device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),
