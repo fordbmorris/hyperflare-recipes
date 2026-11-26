@@ -60,9 +60,11 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
     sampling_defaults=SAMPLING_DEFAULTS,
     # Proposal-only copies: the block's vocabulary head, and the recurrent correction head as row-scaled E4M3.
     draft_head_quantizations=("nvfp4", "mxfp8"), markov_head_quantizations=("fp8",),
-    # Online MXFP8 converts DSpark's qkv, output, and recurrent context projections (`dspark` scope only;
-    # target attention and vocabulary shards retain checkpoint BF16).
-    online_mxfp8=True, online_mxfp8_scope="dspark", online_mxfp8_scopes=("dspark", "all"),
+    # Online MXFP8 conversion groups: `dspark` converts DSpark qkv/output/recurrent context projections only
+    # (default, bit-exact target distribution); `dspark-and-vocabulary-head` adds the target unembedding shard;
+    # `all` converts target attention and DSpark projections; `with-vocabulary-head` converts all three.
+    online_mxfp8=True, online_mxfp8_scope="dspark",
+    online_mxfp8_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"),
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
         device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392),),

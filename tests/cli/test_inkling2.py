@@ -179,7 +179,9 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     (dict(markov_head_quantization="fp8", speculative_widths=(1,)), "positive draft depth"),
     (dict(online_mxfp8="dspark"), "online MXFP8 conversion must be a boolean"),
     (dict(online_mxfp8_scope="dspark"), "requires online MXFP8"),
-    (dict(online_mxfp8=True, online_mxfp8_scope="all"), "scope dspark only"),
+    (dict(online_mxfp8_scope="dspark-and-vocabulary-head"), "requires online MXFP8"),
+    (dict(online_mxfp8_scope="with-vocabulary-head"), "requires online MXFP8"),
+    (dict(online_mxfp8=True, online_mxfp8_scope="kda-input"), "dspark, dspark-and-vocabulary-head, all, or with-vocabulary-head"),
     (dict(online_mxfp8=True, online_mxfp8_scope="dspark", drafting=False), "positive draft depth"),
     (dict(online_mxfp8=True, online_mxfp8_scope="dspark", speculative_widths=(1,)), "positive draft depth"),
     (dict(vocabulary_parallel_sampling="yes"), "must be a boolean"),
@@ -195,17 +197,26 @@ def test_inkling_preparation_config_validates_proposal_head_formats(arguments, m
         PreparationConfig(**arguments)
 
 
-@pytest.mark.parametrize("online,scope,expected_scope", [
-    (False, None, "all"),
-    (True, None, "dspark"),
-    (True, "dspark", "dspark"),
+@pytest.mark.parametrize("online,scope,expected_scope,expected_flags", [
+    (False, None, "all", (False, False, False)),
+    (True, None, "dspark", (True, False, False)),
+    (True, "dspark", "dspark", (True, False, False)),
+    (True, "dspark-and-vocabulary-head", "dspark-and-vocabulary-head", (True, False, True)),
+    (True, "all", "all", (True, True, False)),
+    (True, "with-vocabulary-head", "with-vocabulary-head", (True, True, True)),
 ])
-def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypatch, tmp_path, online, scope, expected_scope):
+def test_inkling_online_mxfp8_scopes_reach_plan_and_preparation(monkeypatch, tmp_path, online, scope, expected_scope, expected_flags):
+    from types import SimpleNamespace
+    from google.protobuf import json_format
     from ignition import planning
+    from ignition.preparation import rebuild_manifest
+    from ignition.preparation import runtime_core_pb2 as proto
     from hyperflare_recipes.recipes.inkling2 import bootstrap
 
     assert RECIPE.online_mxfp8
-    assert (RECIPE.online_mxfp8_scope, RECIPE.online_mxfp8_scopes) == ("dspark", ("dspark", "all"))
+    assert (RECIPE.online_mxfp8_scope, RECIPE.online_mxfp8_scopes) == (
+        "dspark", ("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"),
+    )
     assert not MINI_RECIPE.online_mxfp8
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
     argv = ["export", model.checkpoint.alias,
@@ -220,6 +231,10 @@ def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypa
     assert plan.online_mxfp8_scope == expected_scope
     assert plan.to_dict()["online_mxfp8"] is online
     assert plan.to_dict()["online_mxfp8_scope"] == expected_scope
+    encoded = proto.RebuildManifest()
+    json_format.ParseDict(rebuild_manifest.from_plan(SimpleNamespace(directory=None), plan, compiled_forwards=True),
+                          encoded)
+    assert encoded.online_mxfp8 is online and encoded.online_mxfp8_scope == expected_scope
 
     captured = []
     configuration = bootstrap.PreparationConfig
@@ -237,6 +252,7 @@ def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypa
     config = captured.pop()
     assert config.online_mxfp8 is online
     assert config.online_mxfp8_scope == expected_scope
+    assert (config.mxfp8_dspark, config.mxfp8_attention, config.mxfp8_vocabulary_head) == expected_flags
 
 
 @pytest.mark.parametrize("chunk,expected", [

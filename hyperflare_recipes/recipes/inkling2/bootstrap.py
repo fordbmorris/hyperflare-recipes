@@ -74,8 +74,9 @@ class PreparationConfig(BasePreparationConfig):
     draft_head_quantization: str | None = None
     markov_head_quantization: str | None = None
     vocabulary_parallel_sampling: bool = False
-    # Stores DSpark's qkv, attention output, and recurrent context projections as MXFP8 when `online_mxfp8`
-    # is enabled with scope `dspark`; target attention and vocabulary head retain BF16.
+    # Online MXFP8 conversion group: `dspark` converts DSpark projections only; `dspark-and-vocabulary-head`
+    # adds the target unembedding shard; `all` converts target attention and DSpark projections;
+    # `with-vocabulary-head` converts target attention, DSpark projections, and the target unembedding shard.
     online_mxfp8: bool = False
     online_mxfp8_scope: str = "all"
     sharded_prefill_rows: int | None = SHARDED_PREFILL_ROWS
@@ -124,13 +125,13 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
         if type(self.online_mxfp8) is not bool:
             raise ValueError("Inkling 2 online MXFP8 conversion must be a boolean")
-        if self.online_mxfp8_scope not in ("dspark", "all"):
-            raise ValueError("Inkling 2 online MXFP8 scope must be dspark or all")
+        if self.online_mxfp8_scope not in ("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"):
+            raise ValueError(
+                "Inkling 2 online MXFP8 scope must be dspark, dspark-and-vocabulary-head, all, or with-vocabulary-head"
+            )
         if self.online_mxfp8_scope != "all" and not self.online_mxfp8:
             raise ValueError("Inkling 2 online MXFP8 scope requires online MXFP8 conversion")
-        if self.online_mxfp8 and self.online_mxfp8_scope != "dspark":
-            raise ValueError("Inkling 2 online MXFP8 currently supports scope dspark only (target attention remains BF16)")
-        if self.online_mxfp8 and (not self.drafting or self.draft_tokens < 1):
+        if self.online_mxfp8 and self.online_mxfp8_scope == "dspark" and (not self.drafting or self.draft_tokens < 1):
             raise ValueError("Inkling 2 dspark online MXFP8 requires drafting with positive draft depth")
         if self.sharded_prefill_rows is not None and (type(self.sharded_prefill_rows) is not int or self.sharded_prefill_rows < 1):
             raise ValueError("Inkling 2 sharded prefill row threshold must be None or a positive integer")
@@ -146,6 +147,18 @@ class PreparationConfig(BasePreparationConfig):
         return (parallel_speculative_shapes(self.max_active, self.speculative_widths,
             self.speculative_token_capacity, self.speculative_graph_budget, fixed_width=self.speculative_fixed_width)
             if self.drafting else ())
+
+    @property
+    def mxfp8_dspark(self):
+        return self.online_mxfp8 and self.drafting and self.draft_tokens > 0
+
+    @property
+    def mxfp8_attention(self):
+        return self.online_mxfp8 and self.online_mxfp8_scope in ("all", "with-vocabulary-head")
+
+    @property
+    def mxfp8_vocabulary_head(self):
+        return self.online_mxfp8 and self.online_mxfp8_scope in ("dspark-and-vocabulary-head", "with-vocabulary-head")
 
     @property
     def draft_tokens(self):
@@ -245,8 +258,8 @@ class InklingResume(PreparedResume):
         if vocabulary_parallel:
             from ignition.preparation.persistent import persistent_copy
 
-            width = weights.head.shape[0]
-            device = weights.head.device
+            width = weights.embedding.shape[0]
+            device = weights.embedding.device
             valid_columns = persistent_copy(
                 weights.rank * width + torch.arange(width, device=device) < weights.config.text.valid_vocabulary
             )
@@ -285,7 +298,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     progress=progress, drafting=config.drafting, vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     markov_head_quantization=config.markov_head_quantization,
-                                    dspark_online_mxfp8=config.online_mxfp8 and config.online_mxfp8_scope == "dspark")
+                                    online_mxfp8=config.mxfp8_attention,
+                                    dspark_online_mxfp8=config.mxfp8_dspark,
+                                    mxfp8_vocabulary_head=config.mxfp8_vocabulary_head)
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
@@ -324,7 +339,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         coordinator = CollectivePreparation(group) if group is not None else None
         runtime, vocabulary_runtime, sampling_runtime, logprob_runtime = _collective_runtimes(
             config, group, device, coordinator=coordinator, core_storage=core_storage,
-            hidden=text.hidden, local_vocabulary=weights.head.shape[0],
+            hidden=text.hidden, local_vocabulary=weights.embedding.shape[0],
             draft_block=model.draft.block)
         identity_payload = {"text": model.text.__dict__ | {"local_layers": sorted(model.text.local_layers)},
             "quantization": model.quantization, "headers": headers, "world_size": world,
