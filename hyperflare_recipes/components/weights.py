@@ -481,7 +481,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
     scale_native = (scale_compression is None and swizzled
                     and first % 128 == 0 and local % 128 == 0
                     and (first // group) % 4 == 0 and local_scale_columns % 4 == 0)
-    if s13 is not None and w13_stable:
+    if s13 is not None and w13_stable and f'{prefixes[0]}.{first_name}.{scale_name}' in sources:
         for index, prefix in enumerate(prefixes):
             for projection, _rows in ((first_name, 0), (second_name, local)):
                 source = sources[f'{prefix}.{projection}.{scale_name}']
@@ -504,7 +504,7 @@ def _record_fp4_expert_owner_provenance(prepared, *, prefixes, sources, projecti
                         extents=extents, source_strides=source_strides,
                         destination_strides=destination_strides),)
                 s13_sources.append(entry)
-    if s2 is not None:
+    if s2 is not None and f'{prefixes[0]}.{down_name}.{scale_name}' in sources:
         for index, prefix in enumerate(prefixes):
             source = sources[f'{prefix}.{down_name}.{scale_name}']
             entry = dict(tensor=f'{prefix}.{down_name}.{scale_name}',
@@ -1274,17 +1274,21 @@ class DirectWeightLoader:
                          weight_name="weight", activation="silu", w13_layout="w13", shared_columns=None,
                          global_scale_name="weight_scale_2", global_scale_kind="multiplier",
                          input_scale_name=None, activation_outer_scale="expert",
-                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0):
-        """Prepare NVFP4 or MXFP4 experts, optionally compressing their block scales.
+                         swiglu_alpha=None, swiglu_beta=None, a4_prefill=None, a16_max_tokens=0,
+                         scale_encoding=None):
+        """Prepare NVFP4 or MXFP4 experts, optionally decoding CSF or compressing block scales.
 
         The first two projection names fill the first and second w13 halves in that
-        order; ``w13_layout`` declares which halves hold up and gate. CSF compression
-        requires two caller-owned expansion buffers. Serial routed layers may share
-        those buffers; overlapping calls must not. With ``shared_columns``, each
-        expert's down projection, whose intermediate columns partition across ranks,
-        is read once per host (``SharedColumnReads``).
-        ``a16_max_tokens`` retains an A16 execution view of the same NVFP4
-        weights and selects it by default up to the inclusive token cutoff.
+        order; ``w13_layout`` declares which halves hold up and gate. NVFP4 checkpoints
+        whose block scales use ``csf_32x2_v1`` or ``csf`` planes are decoded once on
+        CUDA during loading into the native scale layout; ``scale_encoding`` optionally
+        validates that encoding against checkpoint metadata. CSF compression requires
+        two caller-owned expansion buffers. Serial routed layers may share those
+        buffers; overlapping calls must not. With ``shared_columns``, each expert's
+        down projection, whose intermediate columns partition across ranks, is read
+        once per host (``SharedColumnReads``). ``a16_max_tokens`` retains an A16
+        execution view of the same NVFP4 weights and selects it by default up to the
+        inclusive token cutoff.
         """
         import torch
         from b12x.moe import fused_moe as moe
@@ -1294,6 +1298,8 @@ class DirectWeightLoader:
 
         self._require_open()
         prefixes = tuple(prefixes)
+        if not prefixes:
+            raise ValueError("FP4 experts require nonempty prefixes")
         sm103 = is_sm103(self.device)
         if type(a16_max_tokens) is not int or a16_max_tokens < 0:
             raise ValueError("a16_max_tokens must be a nonnegative integer")
@@ -1310,12 +1316,20 @@ class DirectWeightLoader:
             raise ValueError("per-token activation outer scales require SM120 NVFP4 A4 experts")
         if sm103 and (scale_compression is not None or scale_scratch is not None):
             raise ValueError("SM103 FP4 experts do not support load-time scale compression")
+        if scale_encoding not in (None, "native", "csf_32x2_v1", "csf"):
+            raise ValueError(f"unsupported FP4 expert scale encoding: {scale_encoding!r}")
         up_name, gate_name, down_name = projection_names
         if format not in ("nvfp4", "mxfp4"):
             raise ValueError("ordinary FP4 experts require NVFP4 or MXFP4")
+        if format != "nvfp4" and scale_encoding not in (None, "native"):
+            raise ValueError("CSF scale decoding in load_fp4_experts requires NVFP4 experts")
+        csf_encoding = (_nvfp4_csf_scale_encoding(self._sources, prefixes, projection_names, scale_name,
+                                                  declared=scale_encoding)
+                        if format == "nvfp4" else None)
+        csf_scales = csf_encoding is not None
         group = 16 if format == "nvfp4" else 32
         scale_dtype = torch.float8_e4m3fn if format == "nvfp4" else torch.uint8
-        first, last = _aligned_range(intermediate_range, intermediate_size, group)
+        first, last = _aligned_range(intermediate_range, intermediate_size, 32 if csf_scales else group)
         local, count = last - first, len(prefixes)
         if not sm103:
             activation_options = {"a16_max_tokens": a16_max_tokens}
@@ -1347,10 +1361,12 @@ class DirectWeightLoader:
             (count, 2 * local, hidden_size // 2), dtype=torch.uint8, device=self.device)
         w2 = (persistent_empty if reuse2[0] else torch.empty)(
             (count, hidden_size, local // 2), dtype=torch.uint8, device=self.device)
-        s13 = (persistent_empty if reuse13[1] and scale_compression is None else torch.empty)(
-            (count, 2 * local, hidden_size // group), dtype=scale_dtype, device=self.device)
-        s2 = (persistent_empty if reuse2[1] and scale_compression is None else torch.empty)(
-            (count, hidden_size, local // group), dtype=scale_dtype, device=self.device)
+        s13 = (None if csf_scales else
+               (persistent_empty if reuse13[1] and scale_compression is None else torch.empty)(
+                   (count, 2 * local, hidden_size // group), dtype=scale_dtype, device=self.device))
+        s2 = (None if csf_scales else
+              (persistent_empty if reuse2[1] and scale_compression is None else torch.empty)(
+                  (count, hidden_size, local // group), dtype=scale_dtype, device=self.device))
         globals13, globals2 = [], []
         shared = shared_columns
         if shared is not None:
@@ -1361,12 +1377,12 @@ class DirectWeightLoader:
         for index, prefix in enumerate(prefixes):
             scales = {}
             for projection, values, blocks in (
-                (up_name, w13[index, :local], s13[index, :local]),
-                (gate_name, w13[index, local:], s13[index, local:]),
-                (down_name, w2[index], s2[index]),
+                (up_name, w13[index, :local], None if csf_scales else s13[index, :local]),
+                (gate_name, w13[index, local:], None if csf_scales else s13[index, local:]),
+                (down_name, w2[index], None if csf_scales else s2[index]),
             ):
                 source = self._sources[f"{prefix}.{projection}.{weight_name}"]
-                scale = self._sources[f"{prefix}.{projection}.{scale_name}"]
+                scale = None if csf_scales else self._sources[f"{prefix}.{projection}.{scale_name}"]
                 if format == "mxfp4":
                     if source.dtype == torch.int8:
                         source = source.view(torch.uint8)
@@ -1376,20 +1392,22 @@ class DirectWeightLoader:
                                  else (intermediate_size, hidden_size))
                 if source.dtype != torch.uint8 or source.shape != (rows, columns // 2):
                     raise ValueError(f"{prefix}.{projection}: packed FP4 weight geometry mismatch")
-                if scale.shape != (rows, columns // group) or scale.dtype != scale_dtype:
+                if scale is not None and (scale.shape != (rows, columns // group) or scale.dtype != scale_dtype):
                     raise ValueError(f"{prefix}.{projection}: {format.upper()} block scale geometry or dtype mismatch")
                 if projection == down_name and shared is not None:
                     # The reader stages the whole projection; its rows are contiguous in the checkpoint.
                     if shared.reader(index) == shared.rank:
                         offset = index // shared.world * slot_bytes
                         self._copy(shared.view(shared.rank, offset, source.shape, torch.uint8), source, numeric=False)
-                        self._copy(shared.view(shared.rank, offset + down_bytes, scale.shape, scale_dtype), scale,
-                                   numeric=False)
+                        if scale is not None:
+                            self._copy(shared.view(shared.rank, offset + down_bytes, scale.shape, scale_dtype), scale,
+                                       numeric=False)
                 else:
                     self._copy(values, source[:, first // 2:last // 2] if projection == down_name
                                else source[first:last])
-                    self._copy(blocks, scale[:, first // group:last // group] if projection == down_name
-                               else scale[first:last])
+                    if scale is not None:
+                        self._copy(blocks, scale[:, first // group:last // group] if projection == down_name
+                                   else scale[first:last])
                 if format == "mxfp4":
                     continue
                 value = self._sources[f"{prefix}.{projection}.{global_scale_name}"]
@@ -1414,12 +1432,14 @@ class DirectWeightLoader:
             for index in range(count):
                 reader, offset = shared.reader(index), index // shared.world * slot_bytes
                 down = shared.view(reader, offset, (hidden_size, intermediate_size // 2), torch.uint8)
-                blocks = shared.view(reader, offset + down_bytes, (hidden_size, intermediate_size // group),
-                                     scale_dtype)
                 w2[index].copy_(down[:, first // 2:last // 2])
-                s2[index].copy_(blocks[:, first // group:last // group])
+                if not csf_scales:
+                    blocks = shared.view(reader, offset + down_bytes, (hidden_size, intermediate_size // group),
+                                         scale_dtype)
+                    s2[index].copy_(blocks[:, first // group:last // group])
             record_numeric_tensor(w2)
-            record_numeric_tensor(s2)
+            if not csf_scales:
+                record_numeric_tensor(s2)
             shared.exchange()
         if (activation_mode == "a4" or a4_prefill) and activation_outer_scale == "expert":
             if scale_vectors is None or len(scale_vectors) != 4:
@@ -1443,10 +1463,29 @@ class DirectWeightLoader:
             target = (persistent_empty if retained else torch.empty)(values.shape, dtype=torch.float32, device=self.device)
             self._copy(target, values)
             device_scales.append(target)
+        if csf_scales:
+            s13src = self._queue_csf_sources(
+                [f"{prefix}.{projection}.{scale_name}" for prefix in prefixes
+                 for projection in (up_name, gate_name)],
+                rows=intermediate_size, columns=hidden_size // group, quantization="nvfp4",
+                temporary=True, join=2, row_range=(first, last))
+            s2src = self._queue_csf_sources(
+                [f"{prefix}.{down_name}.{scale_name}" for prefix in prefixes],
+                rows=hidden_size, columns=intermediate_size // group, quantization="nvfp4",
+                temporary=True, column_range=(first // group, last // group))
         self._session.flush()
         if sm103:
             if swiglu_clamp_after_silu:
                 raise ValueError("SM103 FP4 experts do not support post-SiLU clamping")
+            if csf_scales:
+                from b12x._lib.quant._csf_prepare import expand_source_scales, validate_source
+
+                s13 = torch.empty((count, 2 * local, hidden_size // group), dtype=scale_dtype, device=self.device)
+                s2 = torch.empty((count, hidden_size, local // group), dtype=scale_dtype, device=self.device)
+                for source, destination in ((s13src, s13), (s2src, s2)):
+                    validate_source(source)
+                    expand_source_scales(source, destination, swizzled=False)
+                del s13src, s2src
             return _sm103_fp4_experts(w13, s13, w2, s2, vectors, format=format,
                                       activation_mode=activation_mode, swiglu_limit=swiglu_limit)
         gains = {} if not device_scales else dict(w13_global_scales=device_scales[0], w2_global_scales=device_scales[1])
@@ -1455,16 +1494,32 @@ class DirectWeightLoader:
         scale_allocate = (persistent_empty if scale_compression is None
                           and (activation_mode != "a16" or plan.prepared_format.packing.value == "source_native")
                           else None)
+        if csf_scales:
+            from b12x._lib.quant._csf_prepare import expand_source_scales, validate_source
+
+            # Swizzled F8_128x4 storage rounds rows to 128 and scale columns to 4; padded cells stay zero.
+            alloc = scale_allocate or torch.empty
+            csf13 = alloc((count, (2 * local + 127) // 128 * 128, (hidden_size // group + 3) // 4 * 4),
+                          dtype=scale_dtype, device=self.device)
+            csf2 = alloc((count, (hidden_size + 127) // 128 * 128, (local // group + 3) // 4 * 4),
+                         dtype=scale_dtype, device=self.device)
+            for source, destination in ((s13src, csf13), (s2src, csf2)):
+                validate_source(source)
+                expand_source_scales(source, destination, swizzled=True)
+                record_numeric_tensor(destination)
+            del s13src, s2src
         packed = moe.PackedWeights(
             w13=w13, w2=w2,
-            w13_block_scales=swizzle_block_scale(s13, allocate=scale_allocate) if format == "nvfp4" else s13,
-            w2_block_scales=swizzle_block_scale(s2, allocate=scale_allocate) if format == "nvfp4" else s2, **gains)
+            w13_block_scales=(csf13 if csf_scales else swizzle_block_scale(s13, allocate=scale_allocate))
+            if format == "nvfp4" else s13,
+            w2_block_scales=(csf2 if csf_scales else swizzle_block_scale(s2, allocate=scale_allocate))
+            if format == "nvfp4" else s2, **gains)
         del s13, s2, blocks
         prepared = moe.prepare_weights(plan=plan, weights=packed, scale_scratch=scale_scratch, allocate=persistent_empty)
         source_metadata = _snapshot_fp4_sources(self._sources, tuple(
             f'{prefix}.{projection}.{name}'
             for prefix in prefixes for projection in projection_names
-            for name in (weight_name, scale_name)))
+            for name in ((weight_name,) if csf_scales else (weight_name, scale_name))))
         recorder = lambda value: _record_fp4_expert_owner_provenance(
             value, prefixes=prefixes, sources=source_metadata,
             projection_names=projection_names, weight_name=weight_name,
@@ -1759,6 +1814,42 @@ class DirectWeightLoader:
         for tensor in (*result.components, result.starts):
             record_numeric_tensor(tensor)
         return result
+
+
+def _nvfp4_csf_scale_encoding(sources, prefixes, projection_names, scale_name, *, declared=None):
+    """Validate and resolve NVFP4 expert block-scale encoding across all projections.
+
+    Returns ``'csf_32x2_v1'`` or ``'csf'`` when every projection provides a complete
+    set of compressed scale planes, and ``None`` when all projections use plain scales.
+    """
+    csf_planes = (
+        ("csf_32x2_v1", ("csf32_bases", "csf32_codes", "csf32_page_bases", "csf32_offsets", "csf32_exceptions")),
+        ("csf", ("nvfp4_csf_fixed", "nvfp4_csf_exceptions")),
+    )
+    detected = None
+    for prefix in prefixes:
+        for projection in projection_names:
+            base = f"{prefix}.{projection}.{scale_name}"
+            has_plain = base in sources
+            encoding = None
+            for candidate, suffixes in csf_planes:
+                present = [f"{base}.{suffix}" in sources for suffix in suffixes]
+                if any(present):
+                    if not all(present):
+                        raise ValueError(f"NVFP4 scale encoding requires complete {candidate} planes: {base}")
+                    if encoding is not None:
+                        raise ValueError(f"NVFP4 scale encoding cannot mix CSF formats: {base}")
+                    encoding = candidate
+            if has_plain and encoding is not None:
+                raise ValueError(f"NVFP4 scale encoding cannot mix plain and CSF planes: {base}")
+            current = encoding or "native"
+            if detected is None:
+                detected = current
+            elif current != detected:
+                raise ValueError("each routed expert group must use one complete NVFP4 scale encoding")
+    if declared is not None and declared != detected:
+        raise ValueError(f"declared NVFP4 scale encoding {declared!r} disagrees with checkpoint tensors ({detected!r})")
+    return None if detected == "native" else detected
 
 
 def _mxfp4_source_reuse(rows, columns, *, activation_mode, packing, n64_repack):

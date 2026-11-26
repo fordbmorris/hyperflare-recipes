@@ -719,3 +719,109 @@ def test_mxfp4_csf_tp2_pieces_reconstruct_tp1_containment(tmp_path):
             _assert_piece_coverage(canonical_entry, canonical_owner)
             _assert_contained_piece_bytes(
                 shard_owner, shard_entry, canonical_owner, canonical_entry)
+
+
+def _encode_csf_planes(scale, encoding):
+    """Encode one logical NVFP4 block-scale matrix into checkpoint CSF tensors."""
+    from b12x.loader._csf_blocks import export_csf_blocks
+
+    encoded = encode_csf_source(scale.view(torch.uint8).unsqueeze(0).cuda(), quantization="nvfp4")
+    fixed, exceptions = encoded.components
+    if encoding == "csf":
+        return {
+            "nvfp4_csf_fixed": fixed[0].cpu().contiguous(),
+            "nvfp4_csf_exceptions": exceptions.cpu().reshape(-1).contiguous(),
+        }
+    plane = export_csf_blocks(
+        fixed[0].cpu().numpy(),
+        exceptions.cpu().numpy(),
+        rows=scale.shape[0],
+        columns=scale.shape[1],
+        quantization="nvfp4",
+    )
+    return {
+        f"csf32_{field}": torch.from_numpy(getattr(plane, field)).contiguous()
+        for field in ("bases", "codes", "page_bases", "offsets", "exceptions")
+    }
+
+
+@pytest.mark.parametrize("encoding", ["csf_32x2_v1", "csf"])
+@pytest.mark.parametrize(
+    ("intermediate", "intermediate_range", "mode", "a16_max_tokens"),
+    [
+        # Aligned partition matching native 128x4 swizzle tiles.
+        (256, (128, 256), "a4", 0),
+        # Unaligned partition: 2*local=320 (not %128) and local//16=10 (not %4).
+        (320, (0, 160), "a4", 0),
+        # Unaligned partition with shared A4/A16 SiTU view (2*local=192, local//16=6).
+        (192, (96, 192), "a4", 64),
+        # Pure A16 packed mode.
+        (256, (0, 128), "a16", 0),
+    ],
+)
+@torch.no_grad()
+def test_load_fp4_experts_csf_matches_native_and_unaligned_partition(
+    tmp_path, encoding, intermediate, intermediate_range, mode, a16_max_tokens
+):
+    gen = torch.Generator().manual_seed(951)
+    hidden = 256
+    native_tensors, csf_tensors = {}, {}
+    for expert in range(2):
+        for projection, rows, columns in (
+            ("up_proj", intermediate, hidden),
+            ("gate_proj", intermediate, hidden),
+            ("down_proj", hidden, intermediate),
+        ):
+            data = packed(rows, columns, "nvfp4", gen)
+            prefix = f"experts.{expert}.{projection}"
+            for name, value in data.items():
+                native_tensors[f"{prefix}.{name}"] = value
+            csf_tensors[f"{prefix}.weight"] = data["weight"]
+            csf_tensors[f"{prefix}.weight_scale_2"] = data["weight_scale_2"]
+            for suffix, tensor in _encode_csf_planes(data["weight_scale"], encoding).items():
+                csf_tensors[f"{prefix}.weight_scale.{suffix}"] = tensor
+            if mode == "a4":
+                native_tensors[f"{prefix}.input_scale"] = torch.tensor(0.5)
+                csf_tensors[f"{prefix}.input_scale"] = torch.tensor(0.5)
+
+    native_dir = tmp_path / "native"
+    csf_dir = tmp_path / "csf"
+    native_dir.mkdir()
+    csf_dir.mkdir()
+    native_manifest = checkpoint(native_dir, native_tensors)
+    csf_manifest = checkpoint(csf_dir, csf_tensors)
+    vectors = (
+        tuple(torch.full((2,), value, dtype=torch.float32) for value in (0.5, 0.5, 2.0, 2.0))
+        if mode == "a4"
+        else None
+    )
+    common = dict(
+        hidden_size=hidden,
+        intermediate_size=intermediate,
+        intermediate_range=intermediate_range,
+        format="nvfp4",
+        activation_mode=mode,
+        activation="situ" if a16_max_tokens else "silu",
+        a16_max_tokens=a16_max_tokens,
+        scale_vectors=vectors,
+        input_scale_name="input_scale" if mode == "a4" else None,
+    )
+    with DirectWeightLoader(native_manifest, "cuda:0") as loader:
+        native = loader.load_fp4_experts(("experts.0", "experts.1"), **common)
+    with DirectWeightLoader(csf_manifest, "cuda:0") as loader:
+        csf = loader.load_fp4_experts(("experts.0", "experts.1"), scale_encoding=encoding, **common)
+        assert loader._session.torch_copy_bytes == 0
+
+    for field in ("w1_fp4", "w2_fp4", "w1_blockscale", "w2_blockscale",
+                  "w1_alphas", "w2_alphas", "a1_gscale", "a2_gscale"):
+        left = getattr(native._impl, field)
+        right = getattr(csf._impl, field)
+        assert left.shape == right.shape and left.dtype == right.dtype, (field, left.shape, right.shape)
+        assert torch.equal(left.view(torch.uint8), right.view(torch.uint8)), field
+
+    # Weight provenance stays intact while synthetic decoded scales are omitted.
+    for owner in (csf._impl.w1_fp4, csf._impl.w2_fp4):
+        entry = provenance.lookup(owner)
+        assert entry is not None and entry["sources"]
+    assert provenance.lookup(csf._impl.w1_blockscale) is None
+    assert provenance.lookup(csf._impl.w2_blockscale) is None
