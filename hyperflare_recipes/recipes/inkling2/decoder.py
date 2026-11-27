@@ -35,6 +35,7 @@ from hyperflare_recipes.components.row_shards import (
 from ignition.preparation.examples import declaration_tensor
 
 from .attention import LayerCache, PreparedAttention
+from .experts import PREFILL_A16_MAX_TOKENS
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows
 
@@ -63,6 +64,20 @@ class Scratch:
 SHARDED_PREFILL_ROWS = 2048
 
 
+def expert_activation_mode(*, mode: str, tokens: int,
+                           prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS) -> str:
+    """Select routed-expert activation precision from graph mode and static token capacity.
+
+    Decode and verification graphs run W4A16 (`a16`). Prefill graphs run W4A16 up to
+    `prefill_a16_max_tokens` (inclusive) and calibrated W4A4 (`a4`) above that threshold.
+    """
+    if type(prefill_a16_max_tokens) is not int or prefill_a16_max_tokens < 0:
+        raise ValueError("prefill_a16_max_tokens must be a nonnegative integer")
+    if mode != "prefill":
+        return "a16"
+    return "a16" if tokens <= prefill_a16_max_tokens else "a4"
+
+
 def reduction_dtype(runtime):
     """Element type of cross-rank hidden reductions: BF16 over RoCEnante, FP32 on one host."""
     return torch.bfloat16 if runtime is not None and _roce(runtime) else torch.float32
@@ -78,11 +93,13 @@ class PreparedLayer(torch.nn.Module):
     """One decoder layer. With `rows`, its row-local stages run on this rank's row shard of the chunk."""
 
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
-                 session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None):
+                 session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None,
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS):
         super().__init__()
         self.layer, self.weights, self.text, self.mode = layer, weights, text, mode
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
         self.rows, self.route_gather = rows, route_gather
+        self.prefill_a16_max_tokens = prefill_a16_max_tokens
         # Rows of the row-local stages: the whole chunk, or this rank's shard of it.
         local = tokens if rows is None else rows.shards.rows
         cache_layer = layer if cache_layer is None else cache_layer
@@ -125,10 +142,12 @@ class PreparedLayer(torch.nn.Module):
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        del tokens
+        activation_mode = expert_activation_mode(
+            mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+        )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
-            activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+            activation_mode=activation_mode).functional(session=session)
 
     def forward(self, state, metadata, shard=None, replicated=None):
         if self.rows is not None:
@@ -208,14 +227,15 @@ class PreparedStack:
     """
 
     def __init__(self, weights, pool, metadata, reduction, reduction_dtype, *, mode, tokens, session, workspace,
-                 name, examples=None, rows=None, route_gather=None, need_output=True):
+                 name, examples=None, rows=None, route_gather=None, need_output=True,
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS):
         text = weights.config.text
         self.mode, self.rows = mode, rows
         self.taps = weights.config.draft.taps if weights.draft is not None else ()
         self.need_output = bool(need_output) or bool(self.taps)
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, reduction, reduction_dtype, mode=mode,
             tokens=tokens, session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
-            rows=rows, route_gather=route_gather)
+            rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens)
             for index, layer in enumerate(weights.layers)]
         self.output_mix = None
         if self.need_output:
@@ -254,7 +274,8 @@ class PreparedStack:
 class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
-                 vocabulary_parallel=False, sharded_prefill_rows=SHARDED_PREFILL_ROWS, sample=True, **kwargs):
+                 vocabulary_parallel=False, sharded_prefill_rows=SHARDED_PREFILL_ROWS, sample=True,
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS, **kwargs):
         del tables, kwargs
         if not sample and mode != "prefill":
             raise ValueError("non-sampling decoders require prefill")
@@ -282,7 +303,7 @@ class PreparedDecoder:
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
         self.stack = PreparedStack(weights, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=name, examples=examples, rows=rows, route_gather=route_gather,
-            need_output=self.sample)
+            need_output=self.sample, prefill_a16_max_tokens=prefill_a16_max_tokens)
         self.layers = self.stack.layers
         if self.sample:
             self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
