@@ -77,3 +77,44 @@ def test_prefill_a16_cutoff_rejects_invalid_values(bad):
     with pytest.raises(ValueError, match="prefill W4A16 token cutoff"):
         PreparationConfig(prefill_a16_max_tokens=bad)
 
+
+@pytest.mark.parametrize("rank", range(4))
+def test_expert_loading_autodetects_mxfp8_layers_from_checkpoint_dtypes(rank):
+    prefixes = tuple(f"model.language_model.layers.40.mlp.experts.{expert}" for expert in range(384))
+    sources = {
+        f"{prefix}.{projection}.weight": torch.empty((1, 1), dtype=torch.float8_e4m3fn)
+        for prefix in prefixes for projection in ("up_proj", "gate_proj", "down_proj")
+    }
+    loader = SimpleNamespace(
+        _sources=sources,
+        load_mxfp8_experts=lambda names, **options: ("mxfp8", names, options),
+        load_fp4_experts=lambda names, **options: ("nvfp4", names, options),
+    )
+    kind, names, options = load_experts(loader, 40, shard=TensorParallelShard(rank, 4))
+    assert kind == "mxfp8"
+    assert names == prefixes
+    assert options == dict(
+        hidden_size=4608,
+        intermediate_size=2304,
+        intermediate_range=(rank * 576, (rank + 1) * 576),
+        activation="situ",
+    )
+
+
+@pytest.mark.parametrize("bad_case", ("mixed_dtype", "unsupported_dtype", "missing_projection"))
+def test_expert_format_detection_rejects_inconsistent_layers(bad_case):
+    prefixes = tuple(f"model.language_model.layers.40.mlp.experts.{expert}" for expert in range(384))
+    sources = {
+        f"{prefix}.{projection}.weight": torch.empty((1, 1), dtype=torch.float8_e4m3fn)
+        for prefix in prefixes for projection in ("up_proj", "gate_proj", "down_proj")
+    }
+    if bad_case == "mixed_dtype":
+        sources[f"{prefixes[-1]}.down_proj.weight"] = torch.empty((1, 1), dtype=torch.uint8)
+    elif bad_case == "unsupported_dtype":
+        sources[f"{prefixes[0]}.up_proj.weight"] = torch.empty((1, 1), dtype=torch.bfloat16)
+    else:
+        del sources[f"{prefixes[-1]}.down_proj.weight"]
+    loader = SimpleNamespace(_sources=sources)
+    with pytest.raises(ValueError):
+        load_experts(loader, 40, shard=TensorParallelShard(0, 4))
+
