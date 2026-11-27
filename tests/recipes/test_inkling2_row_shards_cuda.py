@@ -372,3 +372,133 @@ def test_row_sharded_layers_match_replicated_layers(world, tokens, hidden, exper
                 assert (live > 0) or torch.equal(value, history[key])
     routes = reference_seen["layer0.experts"]
     assert bool((routes[1][:live] >= 0).all()) and bool((routes[1][live:] == -1).all())
+
+
+@pytest.mark.parametrize("live", [256, 130, 65, 1, 0])
+@torch.no_grad()
+def test_sharded_dspark_context_matches_replicated_bit_exact(live, monkeypatch):
+    """Per-shard DSpark mix_features + gather matches replicated taps bit-for-bit with 3 fewer shard gathers."""
+    from hyperflare_recipes.recipes.inkling2 import dspark
+    from hyperflare_recipes.recipes.inkling2.dspark_state import mix_features
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+
+    assert os.environ.get("CUDA_VISIBLE_DEVICES"), "assign a CUDA device explicitly"
+    monkeypatch.setattr(row_shards, "PreparedReduceScatter", ReduceScatter)
+    monkeypatch.setattr(row_shards, "PreparedGatherShards", GatherShards)
+    monkeypatch.setattr(row_shards, "PreparedAllGather", EdgeGather)
+
+    world, tokens, hidden, n_taps, n_draft = 4, 256, 512, 8, 5
+    kv_heads_per_rank, head_dim, window, page_tokens = 2, 128, 1024, 128
+    device = torch.device("cuda", 0)
+    gen = torch.Generator(device=device).manual_seed(20261127 + live)
+    taps_full = [torch.randn((tokens, hidden), generator=gen, device=device, dtype=torch.bfloat16) for _ in range(n_taps)]
+    aux_full = torch.stack(taps_full, dim=1)
+    alpha = torch.randn((n_draft + 1, n_taps), generator=gen, device=device, dtype=torch.float32) * 0.25
+    context_norms = [1 + torch.randn((hidden,), generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+                     for _ in range(n_draft)]
+    recurrent_norm = 1 + torch.randn((hidden,), generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+    context_kvs = [torch.randn((2 * kv_heads_per_rank * head_dim, hidden), generator=gen, device=device,
+                               dtype=torch.bfloat16) * (hidden ** -0.5) for _ in range(n_draft)]
+    key_norms = [1 + torch.randn((head_dim,), generator=gen, device=device, dtype=torch.bfloat16) * 0.1
+                 for _ in range(n_draft)]
+
+    m = Metadata.allocate(tokens, 1, tokens // page_tokens + 1, device)
+    m.set(torch.tensor([0], device=device), torch.tensor([live], dtype=torch.int32, device=device),
+          torch.tensor([1], device=device), torch.arange(tokens // page_tokens + 1, dtype=torch.int32, device=device)[None],
+          torch.zeros((1, tokens), dtype=torch.int64, device=device), torch.tensor([1], device=device))
+
+    group = Group(world)
+    draft_cfg = SimpleNamespace(
+        window=window, kv_heads=kv_heads_per_rank * world, head_dim=head_dim, theta=10000.0,
+        local_layers=(0, 1, 3, 4), text={"rms_norm_eps": 1e-6},
+    )
+    draft_weights = SimpleNamespace(
+        alpha=alpha,
+        recurrent=SimpleNamespace(context_norm=recurrent_norm),
+        layers=[SimpleNamespace(context_kv=context_kvs[i], context_key_norm=key_norms[i],
+                                context_norm=context_norms[i]) for i in range(n_draft)],
+    )
+
+    def make_pool():
+        local_k = {i: torch.zeros((3, window, kv_heads_per_rank, head_dim), dtype=torch.bfloat16, device=device)
+                   for i in (0, 1, 3, 4)}
+        local_v = {i: torch.zeros_like(local_k[i]) for i in (0, 1, 3, 4)}
+        global_k = torch.zeros((4, page_tokens, kv_heads_per_rank, head_dim), dtype=torch.bfloat16, device=device)
+        global_v = torch.zeros_like(global_k)
+        rnn = torch.zeros((3, hidden), dtype=torch.bfloat16, device=device)
+        def reserved(name):
+            if name == "draft.rnn_context":
+                return rnn
+            idx, role = name.removeprefix("draft").split(".")
+            return local_k[int(idx)] if role == "key" else local_v[int(idx)]
+        return SimpleNamespace(
+            reserved_region=reserved,
+            key=lambda i, draft=False: global_k,
+            value=lambda i, draft=False: global_v,
+            local_k=local_k, local_v=local_v, global_k=global_k, global_v=global_v, rnn=rnn,
+        )
+
+    class _RowReduce:
+        def __init__(self, runtime):
+            self.runtime = runtime
+        def __call__(self, x):
+            return self.runtime.all_reduce(x)
+
+    with RecordedPreparationSession(device=device, checkpoint="inkling2-d12-test",
+            workload_schema="inkling2-d12", numerical_policy="default", autotune_effort="off") as session:
+        arena = ScratchArena(device)
+        session.register_scratch(arena)
+        examples = {}
+        ref_pools, sharded_pools = [], []
+        ref_ctxs, sharded_ctxs = [], []
+        for rank in range(world):
+            runtime = RankRuntime(group, rank)
+            weights = SimpleNamespace(
+                config=SimpleNamespace(text={"hidden_size": hidden}, draft=draft_cfg),
+                draft=draft_weights,
+                shard=SimpleNamespace(world_size=world),
+            )
+            rp, sp = make_pool(), make_pool()
+            ref_pools.append(rp)
+            sharded_pools.append(sp)
+            ref_ctxs.append(dspark.PreparedContext(
+                weights, aux_full, m, rp, session=session, name=f"ref.r{rank}", workspace=arena, examples=examples
+            ).functional())
+            shards = row_shards.RowShards.of(rank, world, tokens, device, halo=HALO)
+            rows = row_shards.RowShardCollectives(
+                shards, hidden, requests=1, runtime=runtime, session=session, coordinator=None,
+                name=f"sh.r{rank}.rows", examples=examples,
+            )
+            aux_shard = aux_full.index_select(0, shards.own_rows)
+            sharded_ctxs.append((
+                dspark.PreparedContext(
+                    weights, aux_shard, m, sp, session=session, name=f"sh.r{rank}",
+                    workspace=arena, examples=examples, row_shards=rows, row_reduce=_RowReduce(runtime),
+                ).functional(),
+                aux_shard,
+            ))
+        session.tune()
+
+        # Run replicated reference (equivalent to 8 tap gathers + replicated context)
+        for rank in range(world):
+            ref_ctxs[rank](aux_full, m.lengths, m)
+        torch.cuda.synchronize()
+
+        # Run sharded D12 context across all 4 ranks
+        group.kinds, group.log = [[] for _ in range(world)], [[] for _ in range(world)]
+        group.run([lambda ctx=ctx, ax=ax: ctx(ax, m.lengths, m) for ctx, ax in sharded_ctxs])
+        kinds = group.kinds[0]
+        assert kinds.count(f"gather_shards{hidden}") == n_draft  # 5 instead of 8!
+        assert kinds.count("all_reduce") == 1  # single 1-row rnn_context reduction
+
+        for rank in range(world):
+            rp, sp = ref_pools[rank], sharded_pools[rank]
+            assert torch.equal(sp.global_k, rp.global_k), f"rank {rank} global_k mismatch"
+            assert torch.equal(sp.global_v, rp.global_v), f"rank {rank} global_v mismatch"
+            assert torch.equal(sp.rnn, rp.rnn), f"rank {rank} rnn_context mismatch"
+            for i in (0, 1, 3, 4):
+                assert torch.equal(sp.local_k[i], rp.local_k[i]), f"rank {rank} layer {i} local_k mismatch"
+                assert torch.equal(sp.local_v[i], rp.local_v[i]), f"rank {rank} layer {i} local_v mismatch"
+

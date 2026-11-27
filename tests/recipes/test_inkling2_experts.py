@@ -30,9 +30,15 @@ def test_expert_loading_declares_shared_a4_a16_owner_and_exact_tp_partition(rank
     assert names == prefixes
     assert options["intermediate_range"] == (rank * 576, (rank + 1) * 576)
     assert options["hidden_size"] == 4608 and options["intermediate_size"] == 2304
-    assert options["activation_mode"] == "a4" and options["activation"] == "situ"
-    assert options["a16_max_tokens"] == PREFILL_A16_MAX_TOKENS == 2048
+    assert options["activation_mode"] == "a16" and options["activation"] == "situ"
+    assert options["a4_prefill"] is True and options["a16_max_tokens"] == 0
     assert [vector.tolist() for vector in options["scale_vectors"]] == [[.25] * 384] * 2 + [[2.] * 384] * 2
+    _, csf_options = load_experts(loader, 47, shard=TensorParallelShard(rank, 4),
+                                  scale_compression="csf", scale_scratch=("s13", "s2"))
+    assert csf_options["scale_compression"] == "csf"
+    assert csf_options["scale_scratch"] == ("s13", "s2")
+    with pytest.raises(ValueError, match="scale compression"):
+        load_experts(loader, 47, shard=TensorParallelShard(rank, 4), scale_compression="zip")
 
 
 @pytest.mark.parametrize("invalid", ("gate_weight", "gate_input", "shared_input", "zero", "nan", "dtype", "overflow"))

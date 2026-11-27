@@ -1306,8 +1306,8 @@ class DirectWeightLoader:
         if a16_max_tokens and sm103:
             raise ValueError("dual A4/A16 experts require SM120/121")
         if a4_prefill and (sm103 or format != "nvfp4" or activation_mode != "a16"
-                           or activation != "silu" or activation_outer_scale != "expert"):
-            raise ValueError("calibrated A4 prefill requires SM120/121 packed NVFP4 A16 SiLU experts")
+                           or activation not in ("silu", "situ") or activation_outer_scale != "expert"):
+            raise ValueError("calibrated A4 prefill requires SM120/121 packed NVFP4 A16 SiLU or SiTU experts")
         if global_scale_kind not in ("multiplier", "reciprocal"):
             raise ValueError("expert global scale kind must be multiplier or reciprocal")
         if activation_outer_scale not in ("expert", "token"):

@@ -61,6 +61,7 @@ class ModelWeights:
     draft: object | None = None
     vision: object | None = None
     cross_pass_queries_t: torch.Tensor | None = None
+    scale_scratch: tuple[torch.Tensor, ...] = ()
 
     @property
     def rank(self):
@@ -81,7 +82,7 @@ class ModelWeights:
     @classmethod
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
              draft_head_quantization=None, markov_head_quantization=None, online_mxfp8=False,
-             dspark_online_mxfp8=None, mxfp8_vocabulary_head=False):
+             dspark_online_mxfp8=None, mxfp8_vocabulary_head=False, expert_scale_compression="csf"):
         """Load target and optional draft weights with independent online MXFP8 conversion controls.
 
         `online_mxfp8` stores each decoder layer's fused attention input and output projections as MXFP8.
@@ -97,13 +98,16 @@ class ModelWeights:
             raise ValueError("DSpark online MXFP8 conversion must be a boolean")
         if type(mxfp8_vocabulary_head) is not bool:
             raise ValueError("vocabulary head online MXFP8 conversion must be a boolean")
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("expert scale compression must be None or 'csf'")
         before = torch.cuda.memory_allocated(device)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
             from .mini_weights import MiniWeightLoader
             loader_type = MiniWeightLoader
         with loader_type(manifest, device, shard=shard, progress=progress, vision=vision,
-                         online_mxfp8=online_mxfp8) as loader:
+                         online_mxfp8=online_mxfp8,
+                         expert_scale_compression=expert_scale_compression) as loader:
             c = loader.config
             count = c.text.layers if layers is None else layers
             if type(count) is not int or not 1 <= count <= c.text.layers:
@@ -119,6 +123,7 @@ class ModelWeights:
             embedding = vocabulary_rows(TEXT_PREFIX + ".embed_tokens.weight")
             head = vocabulary_rows("lm_head.weight", temporary=mxfp8_vocabulary_head)
             loaded = tuple(loader.load_layer(index) for index in range(count))
+            scale_scratch = loader.scale_scratch
             norm = loader.load_tensor(TEXT_PREFIX + ".norm.weight")
             embed_norm = loader.load_tensor(TEXT_PREFIX + ".embed_norm.weight")
             query = scaled_query(loader.load_tensor(TEXT_PREFIX + ".final_input.query"), c.text.hidden)
@@ -152,16 +157,35 @@ class ModelWeights:
                 torch.cat([loaded[i].message_queries for i in core], dim=0).t().contiguous()
             )
         return cls(c, shard, loaded, embedding, embed_norm, norm, query, head,
-                   torch.cuda.memory_allocated(device) - before, draft, tower, cross_pass_queries_t)
+                   torch.cuda.memory_allocated(device) - before, draft, tower, cross_pass_queries_t,
+                   scale_scratch)
 
 
 class InklingWeightLoader(DirectWeightLoader):
-    def __init__(self, manifest, device, *, shard, progress=None, vision=True, online_mxfp8=False):
+    def __init__(self, manifest, device, *, shard, progress=None, vision=True, online_mxfp8=False,
+                 expert_scale_compression="csf"):
         super().__init__(manifest, device, progress=progress)
         self.online_mxfp8 = online_mxfp8
         self.config = ModelConfig.load(manifest.snapshot)
         self.config.validate_shard(shard)
         self.shard, self.vision = shard, vision
+        if expert_scale_compression not in (None, "csf"):
+            raise ValueError("expert scale compression must be None or 'csf'")
+        self.expert_scale_compression = None if self.config.text.loop is not None else expert_scale_compression
+        self._scale_scratch = ()
+
+    @property
+    def scale_scratch(self):
+        return self._scale_scratch
+
+    def expert_scale_scratch(self):
+        if self.expert_scale_compression is None:
+            return None
+        if not self._scale_scratch:
+            from .experts import allocate_expert_scale_scratch
+
+            self._scale_scratch = allocate_expert_scale_scratch(self.device, shard=self.shard)
+        return self._scale_scratch
 
     @cached_property
     def quantization(self):
@@ -220,7 +244,9 @@ class InklingWeightLoader(DirectWeightLoader):
             norms = tuple(self.load_tensor(prefix + f".{n}_input_layernorm.weight") for n in ("q", "k", "v"))
         attention_query = None if index == 0 else scaled_query(
             self.load_tensor(prefix + ".attention_input.query"), c.hidden)
-        return LayerWeights(attention, load_experts(self, index, shard=s),
+        return LayerWeights(attention, load_experts(self, index, shard=s,
+                scale_compression=self.expert_scale_compression,
+                scale_scratch=self.expert_scale_scratch()),
             load_exact_bfloat16(self, prefix + ".mlp.gate.weight"),
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),
             self.load_tensor(prefix + ".post_attention_convolution.conv1d.weight"),
