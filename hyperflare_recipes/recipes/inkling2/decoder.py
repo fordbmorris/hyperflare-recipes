@@ -46,10 +46,11 @@ class Scratch:
     tokens: int
 
     @classmethod
-    def allocate(cls, config, shard, tokens, samples, device):
+    def allocate(cls, config, shard, tokens, samples, device, *, vocabulary_parallel=False):
         first, last = shard.padded_partition(config.text.vocabulary, alignment=64)
-        return cls(torch.zeros((samples, config.text.valid_vocabulary), dtype=torch.float32, device=device),
-                   torch.zeros((samples, last - first), dtype=torch.float32, device=device), tokens)
+        logits = (torch.empty((samples, 0), dtype=torch.float32, device=device) if vocabulary_parallel
+                  else torch.zeros((samples, config.text.valid_vocabulary), dtype=torch.float32, device=device))
+        return cls(logits, torch.zeros((samples, last - first), dtype=torch.float32, device=device), tokens)
 
     def rows(self, tokens, samples):
         return type(self)(self.logits[:samples], self.local_logits[:samples], tokens)
@@ -260,7 +261,7 @@ class PreparedDecoder:
         self.weights, self.pool, self.mode, self.scratch = weights, pool, mode, scratch
         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
         self.sample = bool(sample)
-        text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
+        text, tokens, samples = weights.config.text, scratch.tokens, scratch.local_logits.shape[0]
         device = weights.embedding.device
         examples = {} if examples is None else examples
         def example(role, shape, dtype=torch.bfloat16):
@@ -286,12 +287,15 @@ class PreparedDecoder:
         if self.sample:
             self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
                                          session=session, name=name + ".logits", examples=examples)
-            local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
-            gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
-            self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
-                runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".logit_gather").functional(session=session)
-            self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
+            if self.vocabulary_parallel:
+                self.gather = self.head = None
+            else:
+                local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
+                gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
+                self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
+                    runtime=vocabulary_runtime, coordinator=coordinator, session=session,
+                    name=name + ".logit_gather").functional(session=session)
+                self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)

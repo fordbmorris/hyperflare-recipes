@@ -182,6 +182,11 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     (dict(online_mxfp8=True, online_mxfp8_scope="all"), "scope dspark only"),
     (dict(online_mxfp8=True, online_mxfp8_scope="dspark", drafting=False), "positive draft depth"),
     (dict(online_mxfp8=True, online_mxfp8_scope="dspark", speculative_widths=(1,)), "positive draft depth"),
+    (dict(vocabulary_parallel_sampling="yes"), "must be a boolean"),
+    (dict(devices=(0,), vocabulary_parallel_sampling=True), "requires tensor parallelism"),
+    (dict(vocabulary_parallel_sampling=True, drafting=False), "positive learned draft depth"),
+    (dict(vocabulary_parallel_sampling=True, speculative_widths=(1,)), "positive learned draft depth"),
+    (dict(vocabulary_parallel_sampling=True, markov_head_quantization="nvfp4"), "BF16 or row-scaled FP8"),
 ])
 def test_inkling_preparation_config_validates_proposal_head_formats(arguments, message):
     from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
@@ -247,3 +252,44 @@ def test_inkling_terminal_prefill_catalog_split(chunk, expected):
     caps = prefill_capacities(chunk)
     assert _terminal_prefill_capacities(caps, has_terminal_op=False) == ()
     assert _terminal_prefill_capacities(caps, has_terminal_op=True) == expected
+
+
+def test_inkling_vocabulary_parallel_sampling_plans_and_prepares(monkeypatch, tmp_path):
+    from ignition.planning import UsageError
+    from hyperflare_recipes.recipes.inkling2 import bootstrap
+
+    assert RECIPE.vocabulary_parallel_world_sizes == (4,)
+    assert MINI_RECIPE.vocabulary_parallel_world_sizes == ()
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    args = _parser().parse_args([
+        "export", model.checkpoint.alias,
+        "--vocabulary-parallel-sampling",
+        "--draft-head-quantization", "nvfp4",
+        "--markov-head-quantization", "fp8",
+    ])
+    spec = preparation.speculation(args, model)
+    assert spec.vocabulary_parallel_sampling
+    devices = tuple(gpu(i, 95) for i in range(4))
+    plan = derive(model=RECIPE, gpus=devices, selected=(0, 1, 2, 3), concurrency=32, speculation=spec)
+    assert plan.speculation.vocabulary_parallel_sampling
+    assert plan.to_dict()["speculation"]["vocabulary_parallel_sampling"] is True
+
+    captured = []
+    configuration = bootstrap.PreparationConfig
+
+    class ConfigurationCaptured(Exception):
+        pass
+
+    def capture_config(**kwargs):
+        captured.append(configuration(**kwargs))
+        raise ConfigurationCaptured
+
+    monkeypatch.setattr(bootstrap, "PreparationConfig", capture_config)
+    with pytest.raises(ConfigurationCaptured):
+        RECIPE.prepare(tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None)
+    config = captured.pop()
+    assert config.vocabulary_parallel_sampling is True
+
+    mini_spec = replace(MINI_RECIPE.speculation, vocabulary_parallel_sampling=True)
+    with pytest.raises(UsageError, match="--vocabulary-parallel-sampling is not supported"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), concurrency=8, speculation=mini_spec)

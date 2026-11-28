@@ -1314,3 +1314,468 @@ class PreparedVocabularyBlockVerification:
         self.residual_gather(self.scratch["residual_summary"])
         finish()
         return self.output
+
+
+@triton.jit
+def _single_score_tiles(
+    VocabularyOffset,
+    Logits,
+    Partials,
+    Histogram,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    Params,
+    TopK,
+    Grammar,
+    GrammarEnabled,
+    Seeds,
+    Counters,
+    logit_row_stride,
+    hist_stride,
+    mask_stride,
+    LOCAL: tl.constexpr,
+    VOCAB: tl.constexpr,
+    BLOCKS: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    tile, row = tl.program_id(0), tl.program_id(1)
+    vocab_offset = tl.load(VocabularyOffset)
+    local_id = tile * BLOCK + tl.arange(0, BLOCK)
+    global_id = vocab_offset + local_id
+    present = (local_id < LOCAL) & (global_id < VOCAB)
+    value = tl.load(Logits + row * logit_row_stride + local_id, present, other=0.0).to(tl.float32)
+    slot = tl.minimum(tl.maximum(tl.load(Slots + row).to(tl.int64), 0), CAPACITY - 1)
+    temperature = tl.load(Params + slot * 6)
+    top_p = tl.load(Params + slot * 6 + 1)
+    min_p = tl.load(Params + slot * 6 + 2)
+    repeat = tl.load(Params + slot * 6 + 3)
+    presence = tl.load(Params + slot * 6 + 4)
+    frequency = tl.load(Params + slot * 6 + 5)
+    if (repeat != 1.0) | (presence.to(tl.int32, bitcast=True) != 0) | (frequency.to(tl.int32, bitcast=True) != 0):
+        count = tl.load(Histogram + slot * hist_stride + global_id, present, other=0)
+        repeated = tl.where(value > 0, tl.div_rn(value, repeat), value * repeat)
+        value = tl.where(count > 0, repeated, value)
+        value -= (count > 0).to(tl.float32) * presence
+        value -= count.to(tl.float32) * frequency
+    value = tl.div_rn(value, tl.where(temperature > 0, temperature, 1.0))
+    if tl.load(GrammarEnabled + slot) != 0:
+        allowed = tl.load(Grammar + slot * mask_stride + global_id // 32, present, other=0)
+        present = present & (((allowed >> (global_id % 32)) & 1) != 0)
+    value = tl.where(present, value, -float("inf"))
+    invalid = tl.sum(((value != value) | (value == float("inf"))).to(tl.int32), 0) != 0
+    if tile == 0:
+        invalid |= ~_row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+        top_k = tl.load(TopK + slot)
+        invalid |= (top_k > 0) & (top_k < VOCAB)
+        invalid |= (top_p != 1.0) | (min_p != 0.0)
+    maximum = tl.max(value, 0)
+    stable_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
+    mass = tl.sum(tl.exp(value - stable_max), 0)
+    noise = _token_noise(tl.load(Seeds + slot).to(tl.int64), tl.load(Counters + slot).to(tl.int64) * 4, global_id)
+    choice = tl.where(temperature > 0, value + noise, value)
+    winner = tl.argmax(choice, 0, tie_break_left=True)
+    partial = Partials + row * 5 * BLOCKS + tile
+    tl.store(partial, maximum)
+    tl.store(partial + BLOCKS, mass)
+    tl.store(partial + 2 * BLOCKS, tl.max(choice, 0))
+    tl.store(partial + 3 * BLOCKS, (vocab_offset + tile * BLOCK + winner).to(tl.float32))
+    tl.store(partial + 4 * BLOCKS, invalid.to(tl.float32))
+
+
+@triton.jit
+def _single_finish(
+    Gathered,
+    Maximum,
+    Mass,
+    Sampled,
+    SampleValid,
+    Slots,
+    Generations,
+    LiveRows,
+    Generation,
+    Status,
+    WORLD: tl.constexpr,
+    CAPACITY: tl.constexpr,
+    BATCH: tl.constexpr,
+    RUNNING: tl.constexpr,
+    RANK_PAD: tl.constexpr,
+):
+    row = tl.program_id(0)
+    rank = tl.arange(0, RANK_PAD)
+    records = Gathered + (row * WORLD + rank) * _WORDS
+    maxima = tl.load(records, rank < WORLD, other=-float("inf"))
+    masses = tl.load(records + 1, rank < WORLD, other=0.0)
+    maximum = tl.max(maxima, 0)
+    origin = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
+    total = tl.sum(masses * tl.exp(maxima - origin), 0)
+    invalid = tl.sum(tl.load(records + 4, rank < WORLD, other=0.0), 0)
+    valid = (
+        (tl.abs(maximum) < float("inf"))
+        & (total > 0)
+        & (total < float("inf"))
+        & (invalid == 0)
+        & _row_live(Slots, Generations, LiveRows, Generation, Status, row, CAPACITY, BATCH, RUNNING)
+    )
+    winners = tl.load(records + 2, rank < WORLD, other=-float("inf"))
+    winning_rank = tl.argmax(winners, 0, tie_break_left=True)
+    ids = tl.load(records + 3, rank < WORLD, other=0.0)
+    token = tl.sum(tl.where(rank == winning_rank, ids, 0.0), 0).to(tl.int32)
+    tl.store(Maximum + row, maximum)
+    tl.store(Mass + row, total)
+    tl.store(Sampled + row, tl.where(valid, token, 0))
+    tl.store(SampleValid + row, valid)
+
+
+class PreparedVocabularyParallelSampling:
+    """Single-step stochastic sampling and logprobs on vocabulary shards without logit gathers.
+
+    Matches `ignition.components.sampling.PreparedSampling` for policies without top-k,
+    top-p, or min-p filtering: penalties, temperature, grammar masking, Gumbel-max draws,
+    request-state commits, and gated raw FP32 logprobs all execute directly on local shards
+    using compact summary exchanges (`SUMMARY_WORDS` FP32 words per row).
+    """
+
+    def __init__(
+        self,
+        logits,
+        state,
+        row_slot_ids,
+        row_generations,
+        live_rows,
+        completion,
+        frame_index,
+        submission_sequence,
+        *,
+        start,
+        runtime,
+        session,
+        coordinator,
+        name,
+        logprob_runtime=None,
+        sample_enabled=None,
+        sample=True,
+        workspace=None,
+    ):
+        from ignition.components.sampling import _check_tensor, _completion_fields
+        from ignition.preparation.persistent import persistent_empty
+        from .vocabulary_logprobs import PreparedVocabularyParallelLogprobs
+
+        if logits.ndim != 2 or logits.dtype not in (torch.float32, torch.bfloat16) or not logits.is_contiguous():
+            raise ValueError("vocabulary-parallel sampling logits require contiguous FP32 or BF16 [rows, local]")
+        rows, local = logits.shape
+        device = logits.device
+        if device.type != "cuda" or state.generation.device != device or not 1 <= rows <= state.capacity:
+            raise ValueError("vocabulary-parallel sampling requires CUDA logits with rows within request capacity")
+        world = 1 if runtime is None else runtime.world_size
+        if (
+            type(start) is not int
+            or start < 0
+            or start % local
+            or start + local > local * world
+            or not (local * (world - 1) < state.vocab_size <= local * world)
+            or state.vocab_size > 2**24
+        ):
+            raise ValueError("vocabulary shards require equal contiguous partitions covering exactly the vocabulary")
+        records = completion.records
+        record_fields = _completion_fields(records, device, state.capacity)
+        for tensor, shape, dtype, label in (
+            (row_slot_ids, (rows,), torch.int32, "row_slot_ids"),
+            (row_generations, (rows,), torch.int64, "row_generations"),
+            (live_rows, (1,), torch.int32, "live_rows"),
+            (frame_index, (1,), torch.int32, "frame_index"),
+            (submission_sequence, (1,), torch.int64, "submission_sequence"),
+        ):
+            _check_tensor(tensor, shape, dtype, device, label)
+        self.state, self.logits = state, logits
+        self.slots, self.generations, self.live_rows = row_slot_ids, row_generations, live_rows
+        self.sample_enabled = (
+            persistent_empty((rows,), dtype=torch.int32, device=device).fill_(1)
+            if sample_enabled is None
+            else sample_enabled
+        )
+        _check_tensor(self.sample_enabled, (rows,), torch.int32, device, "sample_enabled")
+        self.rows, self.local, self.start, self.world = rows, local, start, world
+        self.sample = bool(sample)
+        self.blocks = triton.cdiv(local, 256)
+        self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
+        self.scratch = bind_scratch(
+            dict(
+                partials=((rows, 5, self.blocks), torch.float32),
+                summary=((rows, SUMMARY_WORDS), torch.float32),
+                gathered=((rows, world * SUMMARY_WORDS), torch.float32),
+                maximum=((rows,), torch.float32),
+                mass=((rows, 1), torch.float32),
+                sampled_tokens=((rows,), torch.int32),
+                sample_valid=((rows,), torch.bool),
+            ),
+            device=device,
+            workspace=workspace,
+        )
+        if self.sample:
+            self.gather = PreparedAllGather(
+                self.scratch["summary"],
+                self.scratch["gathered"],
+                runtime=runtime,
+                session=session,
+                coordinator=coordinator,
+                name=name + ".statistics",
+            )
+            self.logprobs = PreparedVocabularyParallelLogprobs(
+                logits,
+                completion,
+                row_slot_ids,
+                row_generations,
+                live_rows,
+                frame_index,
+                vocabulary=state.vocab_size,
+                offset=start,
+                runtime=runtime if logprob_runtime is None else logprob_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=name + ".logprobs",
+            )
+        else:
+            self.gather = None
+            self.logprobs = None
+        self._complete_args = (
+            self.scratch["maximum"],
+            self.scratch["sampled_tokens"],
+            self.scratch["sample_valid"],
+            self.scratch["mass"],
+            row_slot_ids,
+            row_generations,
+            live_rows,
+            self.sample_enabled,
+            state.generation,
+            state.consumed_tokens,
+            state.generated_tokens,
+            state.pending_token,
+            state.status,
+            state.error_code,
+            state.rng_counter,
+            state.histogram,
+            state.max_new_tokens,
+            state.eos_token_ids,
+            state.eos_count,
+            records,
+            frame_index,
+            submission_sequence,
+            state.vocab_size,
+            rows,
+            state.consumed_tokens.stride(0),
+            record_fields,
+            True,
+            state.capacity,
+        )
+        self._prepared = False
+
+    def prepare(self):
+        from ignition.components.sampling import RUNNING, _complete
+
+        state, s = self.state, self.scratch
+        self._record = prepare_triton(
+            _complete,
+            (*self._complete_args[:-2], False, state.capacity),
+            (state.capacity, 1, 1),
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        if self.sample:
+            self._score = prepare_triton(
+                _single_score_tiles,
+                (
+                    self.vocabulary_offset,
+                    self.logits,
+                    s["partials"],
+                    state.histogram,
+                    self.slots,
+                    self.generations,
+                    self.live_rows,
+                    state.generation,
+                    state.status,
+                    state.parameters,
+                    state.top_k,
+                    state.grammar_mask,
+                    state.grammar_enabled,
+                    state.seed,
+                    state.rng_counter,
+                    self.logits.stride(0),
+                    state.histogram.stride(0),
+                    state.grammar_mask.stride(0),
+                ),
+                (self.blocks, self.rows, 1),
+                LOCAL=self.local,
+                VOCAB=state.vocab_size,
+                BLOCKS=self.blocks,
+                CAPACITY=state.capacity,
+                BATCH=self.rows,
+                RUNNING=RUNNING,
+                BLOCK=256,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            self._summary = prepare_triton(
+                _softmax_records,
+                (s["partials"], s["summary"]),
+                (self.rows, 1, 1),
+                BLOCKS=self.blocks,
+                PAD=triton.next_power_of_2(self.blocks),
+                num_warps=4,
+            )
+            self._finish = prepare_triton(
+                _single_finish,
+                (
+                    s["gathered"],
+                    s["maximum"],
+                    s["mass"],
+                    s["sampled_tokens"],
+                    s["sample_valid"],
+                    self.slots,
+                    self.generations,
+                    self.live_rows,
+                    state.generation,
+                    state.status,
+                ),
+                (self.rows, 1, 1),
+                WORLD=self.world,
+                CAPACITY=state.capacity,
+                BATCH=self.rows,
+                RUNNING=RUNNING,
+                RANK_PAD=triton.next_power_of_2(self.world),
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            self._complete = prepare_triton(
+                _complete,
+                self._complete_args,
+                (state.capacity, 1, 1),
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+            self.logprobs.prepare()
+        else:
+            self._score = self._summary = self._finish = self._complete = None
+        self._prepared = True
+
+    def functional(self, *, session, dynamic_inputs=False):
+        if not self._prepared:
+            raise RuntimeError("vocabulary-parallel sampling requires prepare() before functional conversion")
+        self.local_layout = {name: (tuple(value.shape), value.dtype) for name, value in self.scratch.items()}
+        names = {id(value): name for name, value in self.scratch.items()}
+        operations = [op for op in (self._score, self._summary, self._finish, self._complete, self._record) if op is not None]
+        for operation in operations:
+            operation.scratch_slots = tuple(
+                (index, names[id(value)]) for index, value in enumerate(operation.args) if id(value) in names
+            )
+            slots = {index for index, _ in operation.scratch_slots}
+            operation.args = tuple(None if index in slots else value for index, value in enumerate(operation.args))
+        if self._score is not None:
+            self._score.args = (self._score.args[0], None, *self._score.args[2:])
+        row_bindings = [
+            (self._record, (4, 5, 6, 7)),
+        ]
+        if self._score is not None:
+            row_bindings.extend([
+                (self._score, (4, 5, 6)),
+                (self._finish, (5, 6, 7)),
+                (self._complete, (4, 5, 6, 7)),
+            ])
+        for operation, indices in row_bindings:
+            operation.row_slots = tuple(zip(indices, ("slots", "generations", "live_rows", "sample_enabled"), strict=False))
+            if dynamic_inputs:
+                args = list(operation.args)
+                for index in indices:
+                    args[index] = None
+                operation.args = tuple(args)
+        if self.gather is not None:
+            self.gather.functional(session=session)
+        if self.logprobs is not None:
+            self.logprobs.functional(session=session, dynamic_inputs=dynamic_inputs)
+        self._complete_args = ()
+        self.logits = None
+        self.scratch = {}
+        if dynamic_inputs:
+            self.slots = self.generations = self.live_rows = self.sample_enabled = None
+        return self
+
+    def _runtime_rows(self, slots, generations, live_rows, sample_enabled):
+        from ignition.components.sampling import _check_tensor
+
+        values = {
+            "slots": self.slots if slots is None else slots,
+            "generations": self.generations if generations is None else generations,
+            "live_rows": self.live_rows if live_rows is None else live_rows,
+            "sample_enabled": self.sample_enabled if sample_enabled is None else sample_enabled,
+        }
+        if any(value is None for value in values.values()):
+            raise ValueError("functional vocabulary-parallel sampling requires runtime row operands")
+        for name, shape, dtype in (
+            ("slots", (self.rows,), torch.int32),
+            ("generations", (self.rows,), torch.int64),
+            ("live_rows", (1,), torch.int32),
+            ("sample_enabled", (self.rows,), torch.int32),
+        ):
+            _check_tensor(values[name], shape, dtype, self.state.generation.device, name)
+        return values
+
+    def _launch(self, operation, scratch, row_inputs, *, logits=None):
+        args = list(operation.args)
+        if logits is not None:
+            args[1] = logits
+        for index, name in operation.scratch_slots:
+            args[index] = scratch[name]
+        for index, name in getattr(operation, "row_slots", ()):
+            args[index] = row_inputs[name]
+        launch_triton(operation.kernel, operation.compiled, tuple(args), operation.grid, **operation.options)
+
+    def run(self, logits, *, slots=None, generations=None, live_rows=None, sample_enabled=None):
+        if not self._prepared or not self.sample:
+            raise RuntimeError("vocabulary-parallel sampling prepare() must complete with sample=True")
+        row_inputs = self._runtime_rows(slots, generations, live_rows, sample_enabled)
+        scratch = {
+            name: torch.empty(shape, dtype=dtype, device=logits.device)
+            for name, (shape, dtype) in self.local_layout.items()
+            if name != "gathered"
+        }
+        self._launch(self._score, scratch, row_inputs, logits=logits)
+        self._launch(self._summary, scratch, row_inputs)
+        scratch["gathered"] = self.gather(scratch["summary"])
+        self._launch(self._finish, scratch, row_inputs)
+        self._launch(self._complete, scratch, row_inputs)
+        self.logprobs.run(
+            logits,
+            slots=row_inputs["slots"],
+            generations=row_inputs["generations"],
+            live_rows=row_inputs["live_rows"],
+        )
+
+    def record_completion(self, *, slots=None, generations=None, live_rows=None, sample_enabled=None):
+        """Record a consumption-only prefill without a vocabulary projection."""
+        if not self._prepared:
+            raise RuntimeError("vocabulary-parallel sampling prepare() must complete before capture")
+        if hasattr(self, "local_layout"):
+            needed = {name for _, name in self._record.scratch_slots}
+            scratch = {
+                name: torch.empty(shape, dtype=dtype, device=self.state.generation.device)
+                for name, (shape, dtype) in self.local_layout.items()
+                if name in needed
+            }
+            self._launch(self._record, scratch, self._runtime_rows(slots, generations, live_rows, sample_enabled))
+        else:
+            self._record()
+
+    def __call__(self):
+        if not self._prepared or not self.sample:
+            raise RuntimeError("vocabulary-parallel sampling prepare() must complete with sample=True")
+        self._score()
+        self._summary()
+        self.gather(self.scratch["summary"])
+        self._finish()
+        self._complete()
+        self.logprobs()
