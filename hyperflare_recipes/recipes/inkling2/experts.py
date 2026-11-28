@@ -64,13 +64,37 @@ def _expert_scale_vectors(sources, prefixes):
 # Maximum prefill token capacity that executes routed experts in W4A16 (BF16 activations)
 # rather than static-calibrated W4A4 (FP4 activations). With 384 routed experts and top_k=8,
 # capacities up to 2048 average at most 42.7 tokens per expert (under one M=64 tile), staying
-# weight-bandwidth bound on SM121 while keeping the W4A16 byte workspace (186 MiB) inside the
-# W4A4 8192-token workspace (224 MiB) with zero additional device memory.
+# weight-bandwidth bound on SM121.
 PREFILL_A16_MAX_TOKENS = 2048
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_TOKENS):
+def allocate_expert_scale_scratch(device, *, expert_count=384, shard):
+    """Allocate shared E4M3 scale-expansion buffers for serial online-CSF routed layers."""
+    from ignition.preparation.persistent import persistent_empty
+
+    if type(expert_count) is not int or not 1 <= expert_count <= 384:
+        raise ValueError("expert_count must be an integer in [1, 384]")
+    device = torch.device(device)
+    if device.type != "cuda":
+        raise ValueError("expert scale scratch requires a CUDA device")
+    first, last = shard.partition(2304, alignment=64)
+    local = last - first
+    return (
+        persistent_empty(
+            (expert_count, (2 * local + 127) // 128 * 128, (4608 // 16 + 3) // 4 * 4),
+            dtype=torch.float8_e4m3fn, device=device,
+        ),
+        persistent_empty(
+            (expert_count, (4608 + 127) // 128 * 128, (local // 16 + 3) // 4 * 4),
+            dtype=torch.float8_e4m3fn, device=device,
+        ),
+    )
+
+
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_TOKENS,
+                 scale_compression=None, scale_scratch=None):
     """Load one layer's routed experts in its checkpoint precision and layout."""
+    del a16_max_tokens
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
         return load_mini_experts(loader, layer_index, shard=shard)
@@ -83,6 +107,8 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_T
             prefixes, hidden_size=4608, intermediate_size=2304,
             intermediate_range=extent, activation="situ",
         )
+    if scale_compression not in (None, "csf"):
+        raise ValueError(f"Inkling2 expert scale compression must be None or 'csf', got {scale_compression!r}")
     scale_options = {}
     config = getattr(loader, "config", None)
     if config is not None:
@@ -91,11 +117,14 @@ def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_T
             raise ValueError(f"Inkling2 does not support expert scale encoding {encoding!r}")
         if encoding is not None and f"{prefixes[0]}.up_proj.weight_scale" not in loader._sources:
             scale_options["scale_encoding"] = encoding
+    if scale_compression is not None:
+        scale_options["scale_compression"] = scale_compression
+        scale_options["scale_scratch"] = scale_scratch
     return loader.load_fp4_experts(
         prefixes, hidden_size=4608, intermediate_size=2304,
         intermediate_range=extent,
-        format="nvfp4", activation_mode="a4", activation="situ", w13_layout="w13",
-        a16_max_tokens=a16_max_tokens,
+        format="nvfp4", activation_mode="a16", activation="situ", w13_layout="w13",
+        a4_prefill=True, a16_max_tokens=0,
         scale_vectors=_expert_scale_vectors(loader._sources, prefixes),
         input_scale_name="input_scale",
         **scale_options,

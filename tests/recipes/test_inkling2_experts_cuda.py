@@ -16,7 +16,6 @@ pytestmark = pytest.mark.skipif(os.getenv("FLARE_RUN_CUDA_TESTS") != "1",
 @torch.no_grad()
 def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
     from b12x.preparation import PreparationSession
-    from b12x.moe._shared.kernels.w4a16.host import unswizzle_block_scale
     from ignition import runtime_patches
     from hyperflare_recipes.components.moe import PreparedRoutedExperts
     from hyperflare_recipes.components.parallel import TensorParallelShard
@@ -36,37 +35,28 @@ def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
     with DirectWeightLoader(manifest, device, prefixes=(root + ".",)) as loader:
         experts = load_experts(loader, 0, shard=TensorParallelShard(0, 4))
         assert loader._session.torch_copy_bytes == 0
-    assert experts.plan._impl.quant_modes == {"nvfp4", "w4a16"}
-    native = experts._impl.representation_for("w4a16")
-    for tensor, canonical in ((native.w13, experts._impl.w1_fp4), (native.w2, experts._impl.w2_fp4),
-                              (native.w13_scale, experts._impl.w1_blockscale),
-                              (native.w2_scale, experts._impl.w2_blockscale)):
+    assert experts.plan.prepared_format.packing.value == "mma_packed"
+    assert experts.plan.activation.mode.value == "a16"
+    assert experts.plan.activation.a4_prefill is True
+    assert experts.plan._impl.quant_modes == {"w4a16"}
+    packed = experts._impl.representation_for("w4a16")
+    for tensor, canonical in ((packed.w13, experts._impl.w1_fp4), (packed.w2, experts._impl.w2_fp4),
+                              (packed.w13_scale, experts._impl.w1_blockscale),
+                              (packed.w2_scale, experts._impl.w2_blockscale)):
         assert tensor.data_ptr() == canonical.data_ptr()
     selected = (0, 1, 17, 63, 127, 255, 382, 383)
     decoded = []
     with CheckpointTensors(manifest, byte_budget=192 << 20) as reader:
         for expert in selected:
             projections, input_scales = [], []
-            canonical_scales = (
-                unswizzle_block_scale(experts._impl.w1_blockscale[expert].cpu(), 1152, 288),
-                unswizzle_block_scale(experts._impl.w2_blockscale[expert].cpu(), 4608, 36),
-            )
             for projection in ("up_proj", "gate_proj", "down_proj"):
                 prefix = f"{root}.{expert}.{projection}"
                 rows = None if projection == "down_proj" else (0, 576)
-                packed = reader.read(prefix + ".weight", rows=rows)
+                raw_packed = reader.read(prefix + ".weight", rows=rows)
                 scales = reader.read(prefix + ".weight_scale", rows=rows)
                 if projection == "down_proj":
-                    packed, scales = packed[:, :288], scales[:, :36]
-                    expected_packed = experts._impl.w2_fp4[expert]
-                    expected_scales = canonical_scales[1]
-                else:
-                    first = 0 if projection == "up_proj" else 576
-                    expected_packed = experts._impl.w1_fp4[expert, first:first + 576]
-                    expected_scales = canonical_scales[0][first:first + 576]
-                assert torch.equal(packed, expected_packed.cpu())
-                assert torch.equal(scales.float(), expected_scales)
-                projections.append(decode_nvfp4(packed, scales, reader.read(prefix + ".weight_scale_2")))
+                    raw_packed, scales = raw_packed[:, :288], scales[:, :36]
+                projections.append(decode_nvfp4(raw_packed, scales, reader.read(prefix + ".weight_scale_2")))
                 input_scales.append(reader.read(prefix + ".input_scale"))
             decoded.append((projections, input_scales))
     generator = torch.Generator().manual_seed(791)
@@ -78,15 +68,14 @@ def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
     ids = ids_cpu.to(device)
     weights_cpu = torch.softmax(torch.randn(4096, 8, generator=generator), -1)
     weights = weights_cpu.to(device)
-    cases = {(8, "a4"): reference_rows[0], (8, "a16"): reference_rows[0],
-             (64, "a16"): reference_rows[1], (4096, "a4"): reference_rows[2]}
+    cases = {(8, "a16"): reference_rows[0], (64, "a16"): reference_rows[1], (4096, "a4"): reference_rows[2]}
     outputs = {case: torch.empty_like(source[:case[0]]) for case in cases}
     with PreparationSession(device=device, autotune=False, compile_workers=0) as session:
         operations = {case: PreparedRoutedExperts(source[:case[0]], experts, ids[:case[0]], weights[:case[0]], output,
-                      session=session, name=f"inkling2-{case[0]}-{case[1]}", activation_mode=case[1])
+                      session=session, name=f"inkling2-{case[0]}-{case[1]}", a4_prefill=(case[1] == "a4"))
                       for case, output in outputs.items()}
         for (tokens, mode), operation in operations.items():
-            assert operation.plan.query.quant_mode == ("nvfp4" if mode == "a4" else "w4a16")
+            assert operation.plan.query.quant_mode == "w4a16"
             assert operation.experts is experts
             print(f"tokens={tokens} {mode} backend={operation.plan.selection.config.backend}")
         graphs = {}
@@ -136,17 +125,22 @@ def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
 
 
 @torch.no_grad()
-def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
+@pytest.mark.parametrize("scale_compression", [None, "csf"])
+def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity(scale_compression):
+    from types import SimpleNamespace
     from ignition import runtime_patches
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
     from ignition.preparation.compilation import compile_forward
     from ignition.preparation.scratch import ScratchArena
     from ignition.preparation.tuning import RecordedPreparationSession
-    from hyperflare_recipes.components.moe import PreparedRoutedExperts
     from hyperflare_recipes.components.parallel import TensorParallelShard
     from hyperflare_recipes.components.weights import DirectWeightLoader
-    from hyperflare_recipes.recipes.inkling2.decoder import expert_activation_mode
-    from hyperflare_recipes.recipes.inkling2.experts import PREFILL_A16_MAX_TOKENS, load_experts
+    from hyperflare_recipes.recipes.inkling2.decoder import PreparedLayer
+    from hyperflare_recipes.recipes.inkling2.experts import (
+        PREFILL_A16_MAX_TOKENS,
+        allocate_expert_scale_scratch,
+        load_experts,
+    )
 
     snapshot = os.getenv("FLARE_INKLING2_SNAPSHOT")
     if snapshot is None:
@@ -154,11 +148,17 @@ def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
     runtime_patches.apply()
     device = torch.device("cuda:0")
     torch.cuda.set_device(device)
+    shard = TensorParallelShard(0, 4)
     manifest = inspect_indexed_checkpoint(Path(snapshot))
     root = "model.language_model.layers.0.mlp.experts"
+    scale_scratch = allocate_expert_scale_scratch(device, shard=shard) if scale_compression == "csf" else None
     with DirectWeightLoader(manifest, device, prefixes=(root + ".",)) as loader:
-        experts = load_experts(loader, 0, shard=TensorParallelShard(0, 4))
-    assert experts.plan.activation.a16_max_tokens == PREFILL_A16_MAX_TOKENS == 2048
+        experts = load_experts(
+            loader, 0, shard=shard, scale_compression=scale_compression, scale_scratch=scale_scratch,
+        )
+    assert experts.plan.prepared_format.packing.value == "mma_packed"
+    assert experts.plan.activation.a4_prefill is True
+    assert experts.has_csf_blocks is (scale_compression == "csf")
 
     max_tokens = 3072
     generator = torch.Generator().manual_seed(1901)
@@ -167,41 +167,40 @@ def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
     weights = torch.softmax(torch.randn(max_tokens, 8, generator=generator), -1).to(device)
 
     specs = (
-        ("decode", 1, "w4a16", "w4a16"),
-        ("prefill", 128, "w4a16", "w4a16"),
-        ("prefill", PREFILL_A16_MAX_TOKENS, "w4a16", "w4a16"),
-        ("prefill", 3072, "nvfp4", "dynamic"),
+        ("decode", 1, False),
+        ("prefill", 128, False),
+        ("prefill", PREFILL_A16_MAX_TOKENS, False),
+        ("prefill", 3072, True),
     )
     arena = ScratchArena(device)
-    with RecordedPreparationSession(device=device, checkpoint="inkling2-t19-a16-crossover",
-            workload_schema="inkling2-t19-a16-crossover", numerical_policy="default",
+    with RecordedPreparationSession(device=device, checkpoint=f"inkling2-t22-mma-packed-{scale_compression}",
+            workload_schema="inkling2-t22-mma-packed", numerical_policy="default",
             autotune_effort="off", compile_workers=1) as session:
         session.register_scratch(arena)
         ops = {}
-        for mode, tokens, expected_quant, expected_backend in specs:
-            act = expert_activation_mode(mode=mode, tokens=tokens)
-            op = PreparedRoutedExperts(
-                source[:tokens], experts, ids[:tokens], weights[:tokens], torch.empty_like(source[:tokens]),
-                session=session, name=f"inkling2-{mode}-{tokens}", workspace=arena, activation_mode=act,
-            ).functional(session=session)
-            assert op.plan.query.quant_mode == expected_quant
-            ops[(mode, tokens)] = (op, expected_backend)
+        dummy_layer = SimpleNamespace(prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS)
+        example = lambda role, shape, dtype=torch.bfloat16: torch.empty(shape, dtype=dtype, device=device)
+        for mode, tokens, expected_a4 in specs:
+            routes = SimpleNamespace(ids=ids[:tokens], weights=weights[:tokens])
+            op = PreparedLayer._build_experts(
+                dummy_layer, source[:tokens], SimpleNamespace(experts=experts), routes,
+                tokens=tokens, mode=mode, session=session, workspace=arena,
+                name=f"inkling2-{mode}-{tokens}", example=example,
+            )
+            assert op.plan.query.quant_mode == "w4a16"
+            assert op.precision.get("a4_prefill") is expected_a4
+            ops[(mode, tokens)] = (op, expected_a4)
         session.tune()
         arena.release_preparation()
 
         outputs = {}
-        for (mode, tokens), (op, expected_backend) in ops.items():
-            assert op.plan.selection.config.backend == expected_backend
+        for (mode, tokens), (op, expected_a4) in ops.items():
+            assert op.plan.selection.config.backend == "w4a16"
             x, row_ids, row_weights = source[:tokens], ids[:tokens], weights[:tokens]
             compiled = compile_forward(lambda op=op, x=x, r=row_ids, w=row_weights: op(x, r, w))
             eager_out = op(x, row_ids, row_weights)
             compiled_out = compiled()
-            if mode == "decode" or tokens <= 128:
-                assert torch.equal(compiled_out, eager_out)
-            elif tokens <= PREFILL_A16_MAX_TOKENS:
-                rel = float(torch.linalg.vector_norm(compiled_out.float() - eager_out.float())
-                            / torch.linalg.vector_norm(eager_out.float()))
-                assert rel < 1e-4, (tokens, rel)
+            assert torch.equal(compiled_out, eager_out), (scale_compression, mode, tokens)
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 graph_out = compiled()
@@ -212,16 +211,10 @@ def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
             assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
             assert torch.isfinite(graph_out).all()
             first = graph_out.clone()
-            if mode == "decode" or tokens <= PREFILL_A16_MAX_TOKENS:
-                graph_out.fill_(float("nan"))
-                graph.replay()
-                torch.cuda.synchronize()
-                if tokens <= 128:
-                    assert torch.equal(graph_out, first)
-                else:
-                    rep_rel = float(torch.linalg.vector_norm(graph_out.float() - first.float())
-                                    / torch.linalg.vector_norm(first.float()))
-                    assert rep_rel < 1e-4, (tokens, rep_rel)
+            graph_out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.equal(graph_out, first), (scale_compression, mode, tokens, expected_a4)
             outputs[(mode, tokens)] = first
 
         # Prefill W4A16 (128 and 2048) matches decode W4A16 (1) on row 0.
@@ -233,7 +226,6 @@ def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
             cos = float(torch.nn.functional.cosine_similarity(pre_row.float(), dec_row.float(), dim=0))
             assert rel < 0.01, (tokens, rel)
             assert cos > 0.9999, (tokens, cos)
-        # Prefill 128 and 2048 both run packed W4A16 and agree on shared row 0.
         row_rel = float(torch.linalg.vector_norm(
             outputs[("prefill", 128)][0].float() - outputs[("prefill", PREFILL_A16_MAX_TOKENS)][0].float()
         ) / torch.linalg.vector_norm(outputs[("prefill", 128)][0].float()))
