@@ -38,7 +38,7 @@ from ignition.progress import phase
 
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
-from .decoder import PreparedDecoder, Scratch
+from .decoder import PreparedDecoder, SHARDED_PREFILL_ROWS, Scratch
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE
@@ -57,6 +57,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
     decoder_layers: int | None = None
+    sharded_prefill_rows: int | None = SHARDED_PREFILL_ROWS
     benchmark_selection: object | None = None
 
     @property
@@ -140,6 +141,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 online MXFP8 currently supports scope dspark only (target attention remains BF16)")
         if self.online_mxfp8 and (not self.drafting or self.draft_tokens < 1):
             raise ValueError("Inkling 2 dspark online MXFP8 requires drafting with positive draft depth")
+        if self.sharded_prefill_rows is not None and (type(self.sharded_prefill_rows) is not int or self.sharded_prefill_rows < 1):
+            raise ValueError("Inkling 2 sharded prefill row threshold must be None or a positive integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -374,7 +377,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     m = Metadata.allocate(capacity, rows, blocks, device)
                     storage = prefill_storage if mode == "prefill" else decode_storage
                     decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                        mode=mode, session=session, workspace=arena, name=name, **collectives)
+                        mode=mode, session=session, workspace=arena, name=name,
+                        sharded_prefill_rows=config.sharded_prefill_rows, **collectives)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                         validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
@@ -461,7 +465,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         tuning=tuning, compiled_decoder=config.compile_decoder,
         draft_head_quantization=config.draft_head_quantization,
         markov_head_quantization=config.markov_head_quantization,
-        online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope)
+        online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
+        sharded_prefill_rows=config.sharded_prefill_rows)
     # Each decoder layer's weights form one stable payload; vocabulary shards, norms and the output query share misc.
     components = ("embedding", "embedding_norm", "final_norm", "output_query", "unembedding", "draft", "vision")
     if weights.cross_pass_queries_t is not None:
