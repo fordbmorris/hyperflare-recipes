@@ -142,8 +142,12 @@ class PreparedLayer(torch.nn.Module):
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        activation_mode = expert_activation_mode(
-            mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+        plan = getattr(weights.experts, "plan", None)
+        activation_mode = (
+            None if plan is not None and plan.activation.mode == "a8" else
+            expert_activation_mode(
+                mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+            )
         )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
