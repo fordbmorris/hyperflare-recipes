@@ -286,12 +286,14 @@ class PreparedDecoder:
         self.layers = self.stack.layers
         if self.sample:
             self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
-                                         session=session, name=name + ".logits", examples=examples)
+                                         session=session, name=name + ".logits", examples=examples, workspace=workspace)
             if self.vocabulary_parallel:
                 self.gather = self.head = None
             else:
-                local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
-                gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
+                # The embedding and unembedding shards hold the same vocabulary rows; the unembedding may be packed.
+                columns = weights.embedding.shape[0]
+                local = example("local_logits", (samples, columns), torch.float32)
+                gathered = example("gathered_logits", (samples, columns * weights.world), torch.float32)
                 self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
                     runtime=vocabulary_runtime, coordinator=coordinator, session=session,
                     name=name + ".logit_gather").functional(session=session)

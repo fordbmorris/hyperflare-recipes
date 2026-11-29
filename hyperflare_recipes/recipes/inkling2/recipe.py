@@ -121,11 +121,12 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
             draft_head_choices=("nvfp4", "mxfp8"),
             markov_head_choices=("fp8",),
         ),
-        # Online MXFP8 converts DSpark's qkv, output, and recurrent context projections (`dspark` scope only;
-        # target attention and vocabulary shards retain checkpoint BF16).
+        # Online MXFP8 conversion groups: `dspark` converts DSpark qkv/output/recurrent context projections only
+        # (default, bit-exact target distribution); `dspark-and-vocabulary-head` adds the target unembedding shard;
+        # `all` converts target attention and DSpark projections; `with-vocabulary-head` converts all three.
         online_mxfp8=OnlineMXFP8Parameters(
             default_scope="dspark",
-            supported_scopes=("dspark", "all"),
+            supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"),
         ),
         vocabulary_parallel_world_sizes=(4,),
     ),

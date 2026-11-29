@@ -223,11 +223,13 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     (dict(draft_quantization=DraftQuantizationParameters(markov_head_quantization="mxfp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "Markov head quantization"),
     (dict(speculation=None, draft_quantization=DraftQuantizationParameters(draft_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
     (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), draft_quantization=DraftQuantizationParameters(markov_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "online MXFP8 conversion must be a boolean"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "requires online MXFP8"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="all", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "scope dspark only"),
-    (dict(speculation=None, online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "positive draft depth"),
-    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "positive draft depth"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "online MXFP8 conversion must be a boolean"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark-and-vocabulary-head", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="with-vocabulary-head", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="kda-input", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "dspark, dspark-and-vocabulary-head, all, or with-vocabulary-head"),
+    (dict(speculation=None, online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "positive draft depth"),
+    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "positive draft depth"),
     (dict(vocabulary_parallel_sampling="yes"), {}, "must be a boolean"),
     (dict(vocabulary_parallel_sampling=True), dict(devices=(0,)), "requires tensor parallelism"),
     (dict(vocabulary_parallel_sampling=True, speculation=None), {}, "positive learned draft depth"),
@@ -241,16 +243,21 @@ def test_inkling_preparation_config_validates_proposal_head_formats(patch_kwargs
         PreparationConfig(parameters=replace(RECIPE.parameters, **patch_kwargs), **config_kwargs)
 
 
-@pytest.mark.parametrize("online,scope,expected_scope", [
-    (False, None, "all"),
-    (True, None, "dspark"),
-    (True, "dspark", "dspark"),
+@pytest.mark.parametrize("online,scope,expected_scope,expected_flags", [
+    (False, None, "all", (False, False, False)),
+    (True, None, "dspark", (True, False, False)),
+    (True, "dspark", "dspark", (True, False, False)),
+    (True, "dspark-and-vocabulary-head", "dspark-and-vocabulary-head", (True, False, True)),
+    (True, "all", "all", (True, True, False)),
+    (True, "with-vocabulary-head", "with-vocabulary-head", (True, True, True)),
 ])
-def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypatch, tmp_path, online, scope, expected_scope):
+def test_inkling_online_mxfp8_scopes_reach_plan_and_preparation(monkeypatch, tmp_path, online, scope, expected_scope, expected_flags):
     from hyperflare_recipes.recipes.inkling2 import bootstrap
 
     assert RECIPE.parameters.online_mxfp8 is not None
-    assert (RECIPE.parameters.online_mxfp8.default_scope, RECIPE.parameters.online_mxfp8.supported_scopes) == ("dspark", ("dspark", "all"))
+    assert (RECIPE.parameters.online_mxfp8.default_scope, RECIPE.parameters.online_mxfp8.supported_scopes) == (
+        "dspark", ("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"),
+    )
     assert MINI_RECIPE.parameters.online_mxfp8 is None
     model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
     argv = ["export", model.checkpoint.alias,
@@ -281,6 +288,7 @@ def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypa
     config = captured.pop()
     assert config.online_mxfp8 is online
     assert config.online_mxfp8_scope == expected_scope
+    assert (config.mxfp8_dspark, config.mxfp8_attention, config.mxfp8_vocabulary_head) == expected_flags
 
 
 @pytest.mark.parametrize("chunk,expected", [
