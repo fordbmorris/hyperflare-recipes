@@ -24,6 +24,8 @@ def _cfg(**kwargs):
         param_updates["max_concurrency"] = kwargs.pop("max_active")
     if "prefill_chunk_size" in kwargs:
         param_updates["prefill_chunk"] = kwargs.pop("prefill_chunk_size")
+    if "vocabulary_parallel_sampling" in kwargs:
+        param_updates["vocabulary_parallel_sampling"] = kwargs.pop("vocabulary_parallel_sampling")
     if "roce_ring" in kwargs:
         param_updates["roce_ring"] = kwargs.pop("roce_ring")
     if "roce_chain" in kwargs:
@@ -206,3 +208,40 @@ def test_hidden_reductions_round_to_bf16_only_over_roce(monkeypatch):
     assert decoder.reduction_dtype(None) == torch.float32
     assert decoder.reduction_dtype(local) == torch.float32
     assert decoder.reduction_dtype(remote) == torch.bfloat16
+
+
+def test_vocabulary_parallel_sampling_shrinks_roce_and_ipc_gather_channels(monkeypatch):
+    from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY
+
+    roce_config = _cfg(
+        devices=(0,) * 4, hosts=HOSTS, max_active=32, prefill_chunk_size=8192,
+        vocabulary_parallel_sampling=True,
+    )
+    roce_calls, roce_rt = [], object()
+    monkeypatch.setattr(bootstrap, "create_roce_runtime",
+                        lambda group, device, **kwargs: roce_calls.append(kwargs) or roce_rt)
+    channels = bootstrap._collective_runtimes(
+        roce_config, None, None, coordinator=SimpleNamespace(spans_hosts=True),
+        core_storage=None, **GEOMETRY,
+    )
+    assert channels == (roce_rt, None, roce_rt, roce_rt)
+    (call,) = roce_calls
+    assert call["gather_bytes"] == 256 * _SUMMARY * 4
+    assert call["gather_bytes"] < 256 * LOCAL_VOCABULARY * 4 // 100
+
+    ipc_config = _cfg(max_active=32, vocabulary_parallel_sampling=True)
+    gathers, reductions = [], []
+    monkeypatch.setattr(bootstrap, "create_all_gather_runtime",
+                        lambda group, device, **kwargs: gathers.append(kwargs) or object())
+    monkeypatch.setattr(bootstrap, "create_all_reduce_runtime",
+                        lambda group, device, **kwargs: reductions.append(kwargs) or object())
+    ipc = object()
+    ipc_channels = bootstrap._collective_runtimes(
+        ipc_config, None, None, coordinator=SimpleNamespace(spans_hosts=False),
+        core_storage=SimpleNamespace(peer_storage=ipc), **GEOMETRY,
+    )
+    assert ipc_channels[1] is None and ipc_channels[2] is not None and ipc_channels[3] is not None
+    assert gathers == [
+        dict(max_rows=256, columns=64 * 4, ipc=ipc),
+        dict(max_rows=256, columns=512 * 4, ipc=ipc),
+    ]

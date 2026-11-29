@@ -218,22 +218,27 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     assert (config.draft_head_quantization, config.markov_head_quantization) == (draft_head, markov_head)
 
 
-@pytest.mark.parametrize("patch_kwargs,message", [
-    (dict(draft_quantization=DraftQuantizationParameters(draft_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), "draft head quantization"),
-    (dict(draft_quantization=DraftQuantizationParameters(markov_head_quantization="mxfp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), "Markov head quantization"),
-    (dict(speculation=None, draft_quantization=DraftQuantizationParameters(draft_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), "positive draft depth"),
-    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), draft_quantization=DraftQuantizationParameters(markov_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), "positive draft depth"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), "online MXFP8 conversion must be a boolean"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), "requires online MXFP8"),
-    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="all", default_scope="dspark", supported_scopes=("dspark", "all"))), "scope dspark only"),
-    (dict(speculation=None, online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), "positive draft depth"),
-    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), "positive draft depth"),
+@pytest.mark.parametrize("patch_kwargs,config_kwargs,message", [
+    (dict(draft_quantization=DraftQuantizationParameters(draft_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "draft head quantization"),
+    (dict(draft_quantization=DraftQuantizationParameters(markov_head_quantization="mxfp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "Markov head quantization"),
+    (dict(speculation=None, draft_quantization=DraftQuantizationParameters(draft_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
+    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), draft_quantization=DraftQuantizationParameters(markov_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "online MXFP8 conversion must be a boolean"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "requires online MXFP8"),
+    (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="all", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "scope dspark only"),
+    (dict(speculation=None, online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "positive draft depth"),
+    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "all"))), {}, "positive draft depth"),
+    (dict(vocabulary_parallel_sampling="yes"), {}, "must be a boolean"),
+    (dict(vocabulary_parallel_sampling=True), dict(devices=(0,)), "requires tensor parallelism"),
+    (dict(vocabulary_parallel_sampling=True, speculation=None), {}, "positive learned draft depth"),
+    (dict(vocabulary_parallel_sampling=True, speculation=replace(RECIPE.parameters.speculation, draft_tokens=0)), {}, "positive learned draft depth"),
+    (dict(vocabulary_parallel_sampling=True, draft_quantization=DraftQuantizationParameters(markov_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "BF16 or row-scaled FP8"),
 ])
-def test_inkling_preparation_config_validates_proposal_head_formats(patch_kwargs, message):
+def test_inkling_preparation_config_validates_proposal_head_formats(patch_kwargs, config_kwargs, message):
     from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
 
     with pytest.raises(ValueError, match=message):
-        PreparationConfig(parameters=replace(RECIPE.parameters, **patch_kwargs))
+        PreparationConfig(parameters=replace(RECIPE.parameters, **patch_kwargs), **config_kwargs)
 
 
 @pytest.mark.parametrize("online,scope,expected_scope", [
@@ -291,3 +296,44 @@ def test_inkling_terminal_prefill_catalog_split(chunk, expected):
     caps = prefill_capacities(chunk)
     assert _terminal_prefill_capacities(caps, has_terminal_op=False) == ()
     assert _terminal_prefill_capacities(caps, has_terminal_op=True) == expected
+
+
+def test_inkling_vocabulary_parallel_sampling_plans_and_prepares(monkeypatch, tmp_path):
+    from ignition.errors import UsageError
+    from hyperflare_recipes.recipes.inkling2 import bootstrap
+
+    assert RECIPE.parameters.vocabulary_parallel_world_sizes == (4,)
+    assert MINI_RECIPE.parameters.vocabulary_parallel_world_sizes == ()
+    model = ResolvedModel(RECIPE, RECIPE.checkpoints[0])
+    args = parse_args([
+        "export", model.checkpoint.alias,
+        "--vocabulary-parallel-sampling",
+        "--draft-head-quantization", "nvfp4",
+        "--markov-head-quantization", "fp8",
+    ], recipes=recipes())
+    params = replace(preparation.resolve_parameters(model, args), max_concurrency=32)
+    assert params.vocabulary_parallel_sampling
+    devices = tuple(gpu(i, 95) for i in range(4))
+    plan = derive(model=RECIPE, gpus=devices, selected=(0, 1, 2, 3), parameters=params)
+    assert plan.parameters.vocabulary_parallel_sampling
+    assert plan.to_dict()["speculation"]["vocabulary_parallel_sampling"] is True
+
+    captured = []
+    configuration = bootstrap.PreparationConfig
+
+    class ConfigurationCaptured(Exception):
+        pass
+
+    def capture_config(**kwargs):
+        captured.append(configuration(**kwargs))
+        raise ConfigurationCaptured
+
+    monkeypatch.setattr(bootstrap, "PreparationConfig", capture_config)
+    with pytest.raises(ConfigurationCaptured):
+        RECIPE.prepare(tmp_path, plan, compile_forwards=False, kernel_cache=None, progress=None)
+    config = captured.pop()
+    assert config.vocabulary_parallel_sampling is True
+
+    mini_params = replace(MINI_RECIPE.parameters, max_concurrency=8, vocabulary_parallel_sampling=True)
+    with pytest.raises(UsageError, match="--vocabulary-parallel-sampling is not supported"):
+        derive(model=MINI_RECIPE, gpus=(gpu(0, 95),), selected=(0,), parameters=mini_params)

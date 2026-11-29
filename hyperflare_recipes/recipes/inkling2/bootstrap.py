@@ -93,6 +93,10 @@ class PreparationConfig(BasePreparationConfig):
         return self.parameters.draft_quantization.markov_head_quantization
 
     @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return self.parameters.vocabulary_parallel_sampling
+
+    @property
     def online_mxfp8(self) -> bool:
         if self.parameters.online_mxfp8 is None:
             return False
@@ -139,6 +143,14 @@ class PreparationConfig(BasePreparationConfig):
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and (
                 not self.drafting or self.draft_tokens < 1):
             raise ValueError("DSpark proposal head quantization requires drafting with positive draft depth")
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise ValueError("Inkling 2 vocabulary-parallel sampling must be a boolean")
+        if self.vocabulary_parallel_sampling and len(self.devices) < 2:
+            raise ValueError("Inkling 2 vocabulary-parallel sampling requires tensor parallelism")
+        if self.vocabulary_parallel_sampling and (not self.drafting or self.draft_tokens < 1):
+            raise ValueError("vocabulary-parallel sampling requires positive learned draft depth")
+        if self.vocabulary_parallel_sampling and self.markov_head_quantization == "nvfp4":
+            raise ValueError("vocabulary-parallel sampling requires BF16 or row-scaled FP8 Markov weights")
         if type(self.online_mxfp8) is not bool:
             raise ValueError("Inkling 2 online MXFP8 conversion must be a boolean")
         if self.online_mxfp8_scope not in ("dspark", "all"):
@@ -197,6 +209,25 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
         return None, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens)
     vocabulary_rows = max(config.decode_samples, slots)
+    if config.vocabulary_parallel_sampling:
+        from hyperflare_recipes.components.vocabulary_logprobs import _SUMMARY
+
+        if coordinator.spans_hosts:
+            # Every graph retains its vocabulary shard and exchanges only compact FP32
+            # sampling (32 words/row) and raw logprob (256 words/row) summaries.
+            runtime = create_roce_runtime(group, device,
+                max_tokens=max(config.decode_tokens, slots * draft_block if config.drafting else 0), pipe_tokens=tokens,
+                hidden_size=hidden, gather_bytes=vocabulary_rows * _SUMMARY * 4,
+                ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
+            return runtime, None, runtime, runtime
+        ipc = core_storage.peer_storage
+        runtime = create_all_reduce_runtime(group, device, max_tokens=min(tokens, 1024),
+            hidden_size=hidden, element_bytes=4, ipc=ipc)
+        sampling = create_all_gather_runtime(group, device, max_rows=vocabulary_rows,
+            columns=64 * world, ipc=ipc)
+        logprob = create_all_gather_runtime(group, device, max_rows=vocabulary_rows,
+            columns=512 * world, ipc=ipc)
+        return runtime, None, sampling, logprob
     if coordinator.spans_hosts:
         # One-shot reductions cover decode and verification rows and the drafter's block of every request;
         # prefill chunks reduce through the pipelined two-shot path. The largest gather is each rank's FP32
@@ -222,23 +253,35 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
 
 
 class _Softcapped:
-    def __init__(self, projection, softcap):
-        self.projection, self.softcap = projection, softcap
+    def __init__(self, projection, softcap, valid_columns=None):
+        self.projection, self.softcap, self.valid_columns = projection, softcap, valid_columns
 
     def __call__(self, source):
-        return self.softcap * torch.tanh(self.projection(source) / self.softcap)
+        capped = self.softcap * torch.tanh(self.projection(source) / self.softcap)
+        return capped if self.valid_columns is None else torch.where(self.valid_columns, capped, float("-inf"))
 
 
 class InklingResume(PreparedResume):
     """Resumed sampling from the last hidden state through the softcapped FP32 vocabulary shards.
 
-    The gathered logits stop at the valid vocabulary size, so the sampler never
-    reads the masked IDs.
+    Gathered logits stop at the valid vocabulary size; vocabulary-parallel shards mask
+    padded columns from `valid_vocabulary` on with `-inf` so neither sampling nor logprobs
+    read masked IDs.
     """
 
-    def __init__(self, weights, *args, **kwargs):
-        super().__init__(weights, *args, logits_dtype=torch.float32, **kwargs)
-        self.projection = _Softcapped(self.projection, weights.config.text.softcap)
+    def __init__(self, weights, *args, vocabulary_parallel=False, **kwargs):
+        super().__init__(weights, *args, logits_dtype=torch.float32,
+                         vocabulary_parallel=vocabulary_parallel, **kwargs)
+        valid_columns = None
+        if vocabulary_parallel:
+            from ignition.preparation.persistent import persistent_copy
+
+            width = weights.head.shape[0]
+            device = weights.head.device
+            valid_columns = persistent_copy(
+                weights.rank * width + torch.arange(width, device=device) < weights.config.text.valid_vocabulary
+            )
+        self.projection = _Softcapped(self.projection, weights.config.text.softcap, valid_columns)
 
 
 @torch.no_grad()
@@ -360,8 +403,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
     )
     examples = {}
-    prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
-    decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
+    prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device,
+                                       vocabulary_parallel=config.vocabulary_parallel_sampling)
+    decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device,
+                                      vocabulary_parallel=config.vocabulary_parallel_sampling)
     collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
                        vision_state=vision_state, examples=examples)
     speculation = None
@@ -395,6 +440,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         storage = prefill_storage if mode == "prefill" else decode_storage
                         decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
                             mode=mode, session=session, workspace=arena, name=name,
+                            vocabulary_parallel=config.vocabulary_parallel_sampling,
                             sharded_prefill_rows=config.sharded_prefill_rows, sample=sample, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
@@ -403,7 +449,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=speculation.forwards.context if enabled else None,
-                            sample=sample, absorb_context=enabled)
+                            sample=sample, absorb_context=enabled,
+                            vocabulary_parallel=config.vocabulary_parallel_sampling,
+                            sampling_runtime=sampling_runtime, logprob_runtime=logprob_runtime)
                         fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
                         add(name, forward, graph_kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
         if speculation is not None:
@@ -420,7 +468,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}" + suffix
                 forward = InklingResume(weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                    session=session, name=name, workspace=arena)
+                    session=session, name=name, workspace=arena,
+                    vocabulary_parallel=config.vocabulary_parallel_sampling,
+                    sampling_runtime=sampling_runtime, logprob_runtime=logprob_runtime)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
@@ -485,6 +535,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         tuning=tuning, compiled_decoder=config.compile_decoder,
         draft_head_quantization=config.draft_head_quantization,
         markov_head_quantization=config.markov_head_quantization,
+        vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
         online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
         sharded_prefill_rows=config.sharded_prefill_rows)
     # Each decoder layer's weights form one stable payload; vocabulary shards, norms and the output query share misc.

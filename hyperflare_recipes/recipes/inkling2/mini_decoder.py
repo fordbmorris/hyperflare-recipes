@@ -107,7 +107,7 @@ class PreparedLoopDecoder(PreparedDecoder):
         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
         self.sample = bool(sample)
         self.need_output = self.sample or weights.draft is not None
-        text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
+        text, tokens, samples = weights.config.text, scratch.tokens, scratch.local_logits.shape[0]
         device = weights.embedding.device
         examples = {} if examples is None else examples
         def example(role, shape, dtype=torch.bfloat16):
@@ -140,12 +140,15 @@ class PreparedLoopDecoder(PreparedDecoder):
         if self.sample:
             self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
                                          session=session, name=name + ".logits", examples=examples)
-            local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
-            gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
-            self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
-                runtime=vocabulary_runtime, coordinator=coordinator, session=session,
-                name=name + ".logit_gather").functional(session=session)
-            self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
+            if self.vocabulary_parallel:
+                self.gather = self.head = None
+            else:
+                local = example("local_logits", (samples, weights.head.shape[0]), torch.float32)
+                gathered = example("gathered_logits", (samples, weights.head.shape[0] * weights.world), torch.float32)
+                self.gather = PreparedAllGather(local.view(torch.bfloat16), gathered.view(torch.bfloat16),
+                    runtime=vocabulary_runtime, coordinator=coordinator, session=session,
+                    name=name + ".logit_gather").functional(session=session)
+                self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
