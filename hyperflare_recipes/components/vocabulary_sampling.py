@@ -1591,16 +1591,19 @@ def _single_score_tiles(
         invalid |= (top_p != 1.0) | (min_p != 0.0)
     maximum = tl.max(value, 0)
     stable_max = tl.where(tl.abs(maximum) < float("inf"), maximum, 0.0)
-    mass = tl.sum(tl.exp(value - stable_max), 0)
+    exp_val = tl.exp(value - stable_max)
+    mass = tl.sum(exp_val, 0)
+    mass2 = tl.sum(exp_val * exp_val, 0)
     noise = _token_noise(tl.load(Seeds + slot).to(tl.int64), tl.load(Counters + slot).to(tl.int64) * 4, global_id)
     choice = tl.where(temperature > 0, value + noise, value)
     winner = tl.argmax(choice, 0, tie_break_left=True)
-    partial = Partials + row * 5 * BLOCKS + tile
+    partial = Partials + row * 6 * BLOCKS + tile
     tl.store(partial, maximum)
     tl.store(partial + BLOCKS, mass)
     tl.store(partial + 2 * BLOCKS, tl.max(choice, 0))
     tl.store(partial + 3 * BLOCKS, (vocab_offset + tile * BLOCK + winner).to(tl.float32))
     tl.store(partial + 4 * BLOCKS, invalid.to(tl.float32))
+    tl.store(partial + 5 * BLOCKS, mass2)
 
 
 @triton.jit
@@ -1721,7 +1724,7 @@ class PreparedVocabularyParallelSampling:
         self.vocabulary_offset = persistent_copy(torch.tensor([start], dtype=torch.int32, device=device))
         self.scratch = bind_scratch(
             dict(
-                partials=((rows, 5, self.blocks), torch.float32),
+                partials=((rows, 6, self.blocks), torch.float32),
                 summary=((rows, SUMMARY_WORDS), torch.float32),
                 gathered=((rows, world * SUMMARY_WORDS), torch.float32),
                 maximum=((rows,), torch.float32),

@@ -78,7 +78,10 @@ class PreparedRingCommit:
         self.staging = self.rows = self.starts = None
         return self
 
-    def __call__(self, counts, *, staging, rows, starts):
+    def __call__(self, counts, *, staging=None, rows=None, starts=None):
+        staging = self.staging if staging is None else staging
+        rows = self.rows if rows is None else rows
+        starts = self.starts if starts is None else starts
         if counts.shape != self.rows_shape or counts.dtype not in (torch.int32, torch.int64) or counts.device != self.backing.device:
             raise ValueError("accepted counts must match the ring commit's request rows")
         torch.library.wrap_triton(_commit)[self.grid](

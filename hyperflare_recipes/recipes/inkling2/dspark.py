@@ -325,9 +325,10 @@ class SpeculativePreparation:
         self.completion, self.frame, self.sequence = completion, frame, sequence
         self.session, self.workspace, self.collectives = session, workspace, collectives
         self.block_size, self.logit_offset = weights.config.draft.block_size, 1
+        examples = collectives.get("examples")
         self.forwards = DraftForwards(
             decoder,
-            partial(PreparedContext, examples=collectives.get("examples")),
+            PreparedContext if examples is None else partial(PreparedContext, examples=examples),
             PreparedDraft,
         )
         self.vocabulary_parallel_sampling, self.markov_runtime = True, None

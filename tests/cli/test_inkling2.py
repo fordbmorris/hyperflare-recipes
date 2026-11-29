@@ -9,6 +9,7 @@ import json
 import pytest
 
 from ignition.cli import parse_args, preparation
+from ignition.parameters import SpeculationParameters
 from hyperflare_recipes.parameters import DraftQuantizationParameters, OnlineMXFP8Parameters
 from hyperflare_recipes.recipes import ResolvedModel, recipes, resolve
 from hyperflare_recipes.recipes.inkling2.recipe import RECIPE, MINI_RECIPE
@@ -166,7 +167,7 @@ def test_mini_rejects_undeclared_proposal_head_quantization():
             devices=(0, 1, 2, 3),
             parameters=replace(
                 RECIPE.parameters,
-                speculation=replace(RECIPE.parameters.speculation, draft_tokens=0),
+                speculation=SpeculationParameters(draft_tokens=0, max_draft_tokens=7, token_capacity=128),
                 draft_quantization=replace(RECIPE.parameters.draft_quantization, markov_head_quantization="fp8"),
             ),
         )
@@ -222,18 +223,18 @@ def test_inkling_adapter_passes_proposal_head_formats_to_preparation(monkeypatch
     (dict(draft_quantization=DraftQuantizationParameters(draft_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "draft head quantization"),
     (dict(draft_quantization=DraftQuantizationParameters(markov_head_quantization="mxfp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "Markov head quantization"),
     (dict(speculation=None, draft_quantization=DraftQuantizationParameters(draft_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
-    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), draft_quantization=DraftQuantizationParameters(markov_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
+    (dict(speculation=SpeculationParameters(draft_tokens=0, max_draft_tokens=7, token_capacity=128), draft_quantization=DraftQuantizationParameters(markov_head_quantization="fp8", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "positive draft depth"),
     (dict(online_mxfp8=OnlineMXFP8Parameters(enabled="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "online MXFP8 conversion must be a boolean"),
     (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
     (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="dspark-and-vocabulary-head", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
     (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=False, scope="with-vocabulary-head", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "requires online MXFP8"),
     (dict(online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="kda-input", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "dspark, dspark-and-vocabulary-head, all, or with-vocabulary-head"),
     (dict(speculation=None, online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "positive draft depth"),
-    (dict(speculation=replace(RECIPE.parameters.speculation, draft_tokens=0), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "positive draft depth"),
+    (dict(speculation=SpeculationParameters(draft_tokens=0, max_draft_tokens=7, token_capacity=128), online_mxfp8=OnlineMXFP8Parameters(enabled=True, scope="dspark", default_scope="dspark", supported_scopes=("dspark", "dspark-and-vocabulary-head", "all", "with-vocabulary-head"))), {}, "positive draft depth"),
     (dict(vocabulary_parallel_sampling="yes"), {}, "must be a boolean"),
     (dict(vocabulary_parallel_sampling=True), dict(devices=(0,)), "requires tensor parallelism"),
     (dict(vocabulary_parallel_sampling=True, speculation=None), {}, "positive learned draft depth"),
-    (dict(vocabulary_parallel_sampling=True, speculation=replace(RECIPE.parameters.speculation, draft_tokens=0)), {}, "positive learned draft depth"),
+    (dict(vocabulary_parallel_sampling=True, speculation=SpeculationParameters(draft_tokens=0, max_draft_tokens=7, token_capacity=128)), {}, "positive learned draft depth"),
     (dict(vocabulary_parallel_sampling=True, draft_quantization=DraftQuantizationParameters(markov_head_quantization="nvfp4", draft_head_choices=("nvfp4", "mxfp8"), markov_head_choices=("fp8",))), {}, "BF16 or row-scaled FP8"),
 ])
 def test_inkling_preparation_config_validates_proposal_head_formats(patch_kwargs, config_kwargs, message):

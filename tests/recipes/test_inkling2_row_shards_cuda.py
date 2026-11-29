@@ -133,7 +133,7 @@ class RankRuntime:
 
 
 def _bind(component, runtime, output):
-    component.runtime, component.output, component.single, component.dma, component.plan = runtime, output, False, False, None
+    component.runtime, component.output, component.single, component.dma, component.pcie, component.plan = runtime, output, False, False, False, None
     component.concurrent_input = None
     component.handle = next(collectives._HANDLES)
     collectives._OWNERS[component.handle] = component

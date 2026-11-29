@@ -129,7 +129,7 @@ class _GatherShards(collectives.PreparedGatherShards):
     def __init__(self, source, output, *, runtime, session, coordinator, name):
         assert output.shape == (source.shape[0] * runtime.world_size, source.shape[1])
         assert source.dtype == output.dtype == torch.bfloat16 and source.shape[1] * 2 % 16 == 0
-        self.runtime, self.output, self.single, self.dma, self.plan = runtime, output, False, False, None
+        self.runtime, self.output, self.single, self.dma, self.pcie, self.plan = runtime, output, False, False, False, None
         self.concurrent_input = None
         self.handle = next(collectives._HANDLES)
         collectives._OWNERS[self.handle] = self

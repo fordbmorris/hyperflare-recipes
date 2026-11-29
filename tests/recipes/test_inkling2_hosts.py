@@ -99,7 +99,7 @@ def test_thirty_two_requests_size_rounds_scratch_rows_and_prefill_graphs():
 
     config = _cfg(max_active=32, prefill_chunk_size=8192)
     shapes = config.speculative_round_shapes
-    assert {batch for batch, _, _ in shapes} == {1, 2, 4, 8, 16, 32}
+    assert {batch for batch, _, _ in shapes} == {1, 2, 4, 6, 8, 12, 16, 24, 32}
     assert all(packed <= 128 for _, _, packed in shapes) and (32, 8, 128) in shapes and (32, 1, 32) in shapes
     # Packed verification bounds target rows; every request still samples each of its eight positions.
     assert (config.decode_tokens, config.decode_samples) == (128, 256)

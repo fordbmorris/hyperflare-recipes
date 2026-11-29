@@ -366,18 +366,25 @@ def test_mxfp8_unembedding_resume_vocabulary_parallel_rank3_masked_and_graph_rep
 @torch.no_grad()
 def test_all_four_online_mxfp8_scopes_convert_exact_target_subsets(scope, expect_dspark, expect_attn, expect_head):
     """Every declared scope converts its exact subset of DSpark, target attention, and target unembedding."""
+    from dataclasses import replace
     from b12x.gemm.blockscaled._linear import MXFP8LinearWeight
     from b12x.gemm.blockscaled._a16 import NVFP4LinearWeight
     from hyperflare_recipes.recipes.inkling2.bootstrap import PreparationConfig
+    from hyperflare_recipes.recipes.inkling2.recipe import RECIPE
     from hyperflare_recipes.recipes.inkling2.weights import ModelWeights
     from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 
     cfg = PreparationConfig(
-        online_mxfp8=True,
-        online_mxfp8_scope=scope,
-        draft_head_quantization="nvfp4",
-        markov_head_quantization="fp8",
-        vocabulary_parallel_sampling=True,
+        parameters=replace(
+            RECIPE.parameters,
+            online_mxfp8=replace(RECIPE.parameters.online_mxfp8, enabled=True, scope=scope),
+            draft_quantization=replace(
+                RECIPE.parameters.draft_quantization,
+                draft_head_quantization="nvfp4",
+                markov_head_quantization="fp8",
+            ),
+            vocabulary_parallel_sampling=True,
+        ),
     )
     assert (cfg.mxfp8_dspark, cfg.mxfp8_attention, cfg.mxfp8_vocabulary_head) == (
         expect_dspark,
