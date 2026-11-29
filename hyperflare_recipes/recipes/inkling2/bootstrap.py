@@ -7,6 +7,7 @@ import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +26,7 @@ from ignition.preparation.capture import capture_forwards
 from ignition.preparation.checkpoint import inspect_indexed_checkpoint
 from ignition.preparation.collectives import CollectivePreparation, create_roce_runtime
 from hyperflare_recipes.components.collectives import create_all_reduce_runtime, create_all_gather_runtime
+from ignition.preparation.disposable import storage_ranges
 from ignition.preparation.execution import GraphSignature
 from hyperflare_recipes.fixtures.recurrent import register_benchmark_state
 from ignition.preparation.host_memory import release_unused
@@ -68,6 +70,7 @@ class PreparationConfig(BasePreparationConfig):
     decoder_layers: int | None = None
     sharded_prefill_rows: int | None = SHARDED_PREFILL_ROWS
     prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS
+    expert_scale_compression: str | None = "csf"
     benchmark_selection: object | None = None
 
     @property
@@ -167,6 +170,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 sharded prefill row threshold must be None or a positive integer")
         if type(self.prefill_a16_max_tokens) is not int or self.prefill_a16_max_tokens < 0:
             raise ValueError("Inkling 2 prefill W4A16 token cutoff must be a nonnegative integer")
+        if self.expert_scale_compression not in (None, "csf"):
+            raise ValueError("Inkling 2 expert scale compression must be None or 'csf'")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -334,7 +339,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     markov_head_quantization=config.markov_head_quantization,
                                     online_mxfp8=config.mxfp8_attention,
                                     dspark_online_mxfp8=config.mxfp8_dspark,
-                                    mxfp8_vocabulary_head=config.mxfp8_vocabulary_head)
+                                    mxfp8_vocabulary_head=config.mxfp8_vocabulary_head,
+                                    expert_scale_compression=config.expert_scale_compression)
         weights_bytes = torch.cuda.memory_allocated(device)
     page_cache_paths = ()
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -392,6 +398,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         if config.online_mxfp8:
             identity_payload["online_mxfp8"] = True
             identity_payload["online_mxfp8_scope"] = config.online_mxfp8_scope
+        if config.expert_scale_compression is not None:
+            identity_payload["expert_scale_compression"] = config.expert_scale_compression
         identity = hashlib.sha256(json.dumps(identity_payload, sort_keys=True, default=str).encode()).hexdigest()
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -475,9 +483,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                 validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                             # Retain DSpark prefill context absorption on non-terminal chunks so draft layer 2's
                             # global KV cache and local KV rings stay complete at every prefix checkpoint cut.
+                            context_factory = (
+                                (partial(speculation.forwards.context, row_shards=decoder.row_shards,
+                                         row_reduce=decoder.row_reduce)
+                                 if getattr(decoder, "row_shards", None) is not None
+                                 else speculation.forwards.context)
+                                if enabled else None
+                            )
                             forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                                 coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                                context_factory=speculation.forwards.context if enabled else None,
+                                context_factory=context_factory,
                                 sample=sample, absorb_context=enabled,
                                 vocabulary_parallel=config.vocabulary_parallel_sampling,
                                 sampling_runtime=sampling_runtime, logprob_runtime=logprob_runtime)
@@ -581,7 +596,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
         online_mxfp8=config.online_mxfp8, online_mxfp8_scope=config.online_mxfp8_scope,
         sharded_prefill_rows=config.sharded_prefill_rows,
-        prefill_a16_max_tokens=config.prefill_a16_max_tokens)
+        prefill_a16_max_tokens=config.prefill_a16_max_tokens,
+        expert_scale_compression=config.expert_scale_compression)
     # Each decoder layer's weights form one stable payload; vocabulary shards, norms and the output query share misc.
     components = ("embedding", "embedding_norm", "final_norm", "output_query", "unembedding", "draft", "vision")
     if weights.cross_pass_queries_t is not None:
@@ -591,7 +607,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         signatures={name: signatures[name] for name in graphs}, max_active=config.max_active, session=session,
         server_config=server_config, memory_report=memory,
         forwards={name: compiled.get(name, forwards[name]) for name in graphs},
-        export_zero_ranges=completion.zero_ranges(),
+        export_zero_ranges=(*completion.zero_ranges(), *storage_ranges(weights.scale_scratch)),
         resources=(weights, pool, requests, inputs, admission, commands, completion, forwards, arena, session,
                    compiled, stream, graph_pool, coordinator, runtime, vocabulary_runtime, sampling_runtime, logprob_runtime, speculation, vision_state),
         # Ranks on separate hosts share one runtime across these roles; close it once.

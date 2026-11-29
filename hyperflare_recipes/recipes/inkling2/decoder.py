@@ -22,7 +22,7 @@ from types import SimpleNamespace
 import torch
 
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
-from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedChunkedAllReduce, _roce
+from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedAllReduce, PreparedChunkedAllReduce, _roce
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
@@ -143,15 +143,25 @@ class PreparedLayer(torch.nn.Module):
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
         plan = getattr(weights.experts, "plan", None)
-        activation_mode = (
-            None if plan is not None and plan.activation.mode == "a8" else
-            expert_activation_mode(
-                mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+        plan_mode = None if plan is None else getattr(plan.activation.mode, "value", plan.activation.mode)
+        if plan_mode == "a16":
+            a4_prefill = (
+                bool(plan.activation.a4_prefill)
+                and mode == "prefill"
+                and tokens > self.prefill_a16_max_tokens
             )
-        )
+            activation_mode = None
+        else:
+            a4_prefill = False
+            activation_mode = (
+                None if plan_mode == "a8" else
+                expert_activation_mode(
+                    mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+                )
+            )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
-            activation_mode=activation_mode).functional(session=session)
+            a4_prefill=a4_prefill, activation_mode=activation_mode).functional(session=session)
 
     def forward(self, state, metadata, shard=None, replicated=None):
         if self.rows is not None:
@@ -232,11 +242,14 @@ class PreparedStack:
 
     def __init__(self, weights, pool, metadata, reduction, reduction_dtype, *, mode, tokens, session, workspace,
                  name, examples=None, rows=None, route_gather=None, need_output=True,
+                 gather_taps=True, gather_output=True,
                  prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS):
         text = weights.config.text
         self.mode, self.rows = mode, rows
         self.taps = weights.config.draft.taps if weights.draft is not None else ()
         self.need_output = bool(need_output) or bool(self.taps)
+        self.gather_taps = bool(gather_taps)
+        self.gather_output = bool(gather_output)
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, reduction, reduction_dtype, mode=mode,
             tokens=tokens, session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
             rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens)
@@ -257,7 +270,7 @@ class PreparedStack:
             state = ResidualState((), hidden.index_select(0, rows.shards.own_rows))
         for index, layer in enumerate(self.layers):
             if index in self.taps:
-                taps.append(state.partial if rows is None else rows.gather(state.partial))
+                taps.append(state.partial if (rows is None or not self.gather_taps) else rows.gather(state.partial))
             if rows is None:
                 state, record = layer(state, metadata)
             else:
@@ -268,10 +281,13 @@ class PreparedStack:
         if not self.need_output:
             return None, taps, records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
-        if rows is not None:
+        if rows is not None and self.gather_output:
             normalized = rows.gather(normalized)
         if self.taps:
-            taps.append(normalized)
+            if rows is not None and not self.gather_taps and self.gather_output:
+                taps.append(normalized.index_select(0, rows.shards.own_rows))
+            else:
+                taps.append(normalized)
         return normalized, taps, records
 
 
@@ -296,7 +312,7 @@ class PreparedDecoder:
         partial = example("partial", (tokens, text.hidden), self.reduction_dtype)
         self.reduce = PreparedChunkedAllReduce(partial, example("reduced", partial.shape, self.reduction_dtype),
             runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session)
-        rows = route_gather = None
+        rows = route_gather = row_reduce = None
         halo = text.convolution_width - 1
         if (mode == "prefill" and sharded_prefill_rows is not None
                 and row_sharding_fits(runtime, partial, halo=halo, minimum_rows=sharded_prefill_rows)):
@@ -305,9 +321,18 @@ class PreparedDecoder:
             rows = RowShardCollectives(shards, text.hidden, requests=metadata.lengths.numel(),
                                        name=name + ".rows", **collectives)
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
+            if self.sample or weights.draft is not None:
+                row_reduce = PreparedAllReduce(
+                    example("row_reduce_in", (samples, text.hidden), self.reduction_dtype),
+                    example("row_reduce_out", (samples, text.hidden), self.reduction_dtype),
+                    runtime=runtime, coordinator=coordinator, session=session,
+                    name=name + ".row_reduce",
+                ).functional(session=session)
+        self.row_shards, self.row_reduce = rows, row_reduce
         self.stack = PreparedStack(weights, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=name, examples=examples, rows=rows, route_gather=route_gather,
-            need_output=self.sample, prefill_a16_max_tokens=prefill_a16_max_tokens)
+            need_output=self.sample, gather_taps=rows is None, gather_output=rows is None,
+            prefill_a16_max_tokens=prefill_a16_max_tokens)
         self.layers = self.stack.layers
         if self.sample:
             self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
@@ -326,7 +351,8 @@ class PreparedDecoder:
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
-        self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
+        aux_rows = tokens if rows is None else rows.shards.rows
+        self.auxiliary = (example("auxiliary", (aux_rows, len(weights.config.draft.taps), text.hidden))
                           if weights.draft is not None else None)
         self.local_logits = scratch.local_logits
         embedded = example("embedded", (tokens, text.hidden))
@@ -348,7 +374,15 @@ class PreparedDecoder:
         auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
             return None, None, auxiliary, tuple(records)
-        sampled_hidden = normalized[m.sample_indices]
+        if self.row_shards is not None:
+            local_idx = m.sample_indices.long() - self.row_shards.shards.offset
+            owned = (local_idx >= 0) & (local_idx < self.row_shards.shards.rows)
+            picked = normalized.index_select(0, local_idx.clamp(0, self.row_shards.shards.rows - 1))
+            sampled_hidden = self.row_reduce(
+                torch.where(owned[:, None], picked, 0).to(self.reduction_dtype)
+            ).to(torch.bfloat16)
+        else:
+            sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         logits = local if self.vocabulary_parallel else self.gather(local.view(torch.bfloat16)).view(torch.float32)[:, :t.valid_vocabulary].contiguous()
         return sampled_hidden, logits, auxiliary, tuple(records)
