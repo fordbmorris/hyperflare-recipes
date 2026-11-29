@@ -63,6 +63,11 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=128,
                                           packed_verification=True, graph_budget=64),
         vision=VisionParameters(separable_encoder=True),
+        # Proposal-only copies: the block's vocabulary head, and the recurrent correction head as row-scaled E4M3.
+        draft_quantization=DraftQuantizationParameters(
+            draft_head_choices=("nvfp4", "mxfp8"),
+            markov_head_choices=("fp8",),
+        ),
     ),
     ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))

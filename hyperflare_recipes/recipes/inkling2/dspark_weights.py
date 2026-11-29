@@ -83,21 +83,29 @@ class RecurrentWeights:
     state_weight: torch.Tensor
     context_weight: torch.Tensor
     bias: torch.Tensor
-    head: torch.Tensor
+    # Vocabulary rows by recurrent rank: BF16, packed NVFP4, or row-scaled E4M3 when quantized.
+    head: object
     head_bias: torch.Tensor
     context_norm: torch.Tensor
     softcap: float = 30.
 
 
-def fold_recurrent_head(head, hidden_out, hidden_bias, *, chunk=4096, temporary=False):
-    """Fold the BF16 output map through the vocabulary head with FP64 products."""
+def fold_recurrent_head(head, hidden_out, hidden_bias, *, chunk=4096, temporary=False, allocate=None):
+    """Fold the BF16 output map through the vocabulary head with FP64 products.
+
+    `allocate` places the folded matrix; callers that quantize it may pass `temporary=True`
+    or a transient allocator.
+    """
     if (head.ndim != 2 or hidden_out.ndim != 2 or hidden_out.shape[0] != head.shape[1]
             or hidden_bias.shape != (head.shape[1],)
             or any(t.dtype != torch.bfloat16 or t.device != head.device for t in (head, hidden_out, hidden_bias))):
         raise ValueError("recurrent output folding requires compatible BF16 output and vocabulary matrices")
     shape = (head.shape[0], hidden_out.shape[1])
-    weight = (torch.empty(shape, dtype=torch.bfloat16, device=head.device) if temporary
-              else persistent_empty(shape, torch.bfloat16, head.device))
+    if allocate is not None:
+        weight = allocate(shape, torch.bfloat16, head.device)
+    else:
+        weight = (torch.empty(shape, dtype=torch.bfloat16, device=head.device) if temporary
+                  else persistent_empty(shape, torch.bfloat16, head.device))
     bias = persistent_empty((head.shape[0],), torch.bfloat16, head.device)
     projection, offset = hidden_out.double(), hidden_bias.double()
     for start in range(0, head.shape[0], chunk):
@@ -123,7 +131,7 @@ class DraftWeights:
              draft_head_quantization=None, markov_head_quantization=None):
         if draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {draft_head_quantization!r}")
-        if markov_head_quantization not in (None, "nvfp4"):
+        if markov_head_quantization not in (None, "fp8", "nvfp4"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {markov_head_quantization!r}")
         snapshot = Path(snapshot)
         sidecar, tensors = _read_header(snapshot / "mtp.safetensors", "mtp.safetensors")
@@ -175,9 +183,16 @@ class DraftWeights:
             head, head_bias = fold_recurrent_head(
                 target_head, hidden_out, hidden_bias, temporary=markov_head_quantization is not None
             )
-            if markov_head_quantization == "nvfp4":
+            if markov_head_quantization == "fp8":
+                from hyperflare_recipes.components.markov_sampling import fp8_markov_head
+                folded = head
+                head = fp8_markov_head(folded)
+                del folded
+            elif markov_head_quantization == "nvfp4":
                 from hyperflare_recipes.components.vocabulary import nvfp4_draft_head
-                head = nvfp4_draft_head(head)
+                folded = head
+                head = nvfp4_draft_head(folded)
+                del folded
             recurrent = RecurrentWeights(embedding, persistent_copy(state[:, :2 * rank].contiguous()),
                 persistent_copy(state[:, 2 * rank:].contiguous()), persistent_copy(vector("markov_head.rnn_proj.bias", 3 * rank).float()),
                 head, head_bias, vector("markov_head.dflare_norm.weight", hidden))

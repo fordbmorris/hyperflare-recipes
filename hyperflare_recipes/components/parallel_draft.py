@@ -716,10 +716,19 @@ class PreparedParallelDraftRound:
                         scores = torch.empty_like(draft_logits)[:, o.logit_offset:o.logit_offset + w - 1]
                     copy_kwargs = dict(copy_active=copy_active, copy_tokens=copy_tokens) if fused_copy else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
+                    # When the recurrent head exposes `project_context`, the draft states and target
+                    # context do not depend on the draws: project them once before the step loop.
+                    fixed = (self.recurrent.project_context(
+                        hidden[:, o.logit_offset:o.logit_offset + proposal_steps], context)
+                        if hasattr(self.recurrent, "project_context") else None)
                     for index in range(proposal_steps):
-                        state, logits = self.recurrent.step(state, markov_token,
-                            hidden[:, index + o.logit_offset].contiguous(), context,
-                            None if base is None else base[:, index])
+                        if fixed is not None:
+                            state, logits = self.recurrent.step(state, markov_token, fixed[:, index],
+                                None if base is None else base[:, index])
+                        else:
+                            state, logits = self.recurrent.step(state, markov_token,
+                                hidden[:, index + o.logit_offset].contiguous(), context,
+                                None if base is None else base[:, index])
                         scores[:, index].copy_(logits)
                         self.full_proposal.run_step(index, scores, drafts, pending=markov_token,
                             seeds=seed, offsets=base_offset, probabilities=probabilities, valid=valid,

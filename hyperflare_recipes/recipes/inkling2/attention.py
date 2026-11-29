@@ -480,6 +480,8 @@ def _retain_kv_kernel(
         return
     start = tl.load(Starts + b).to(tl.int64)
     srow = tl.load(StateRows + b).to(tl.int64)
+    if srow <= 0:
+        return
     qstart = tl.load(QueryStartLoc + b).to(tl.int64)
     pos = start + k_idx
     slot = pos % RING_LEN

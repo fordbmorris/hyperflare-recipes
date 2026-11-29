@@ -113,10 +113,11 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 verification widths must be in [1, 8]")
         if self.draft_head_quantization not in (None, "nvfp4", "mxfp8"):
             raise ValueError(f"unsupported DSpark draft head quantization: {self.draft_head_quantization!r}")
-        if self.markov_head_quantization not in (None, "nvfp4"):
+        if self.markov_head_quantization not in (None, "fp8", "nvfp4"):
             raise ValueError(f"unsupported DSpark Markov head quantization: {self.markov_head_quantization!r}")
-        if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and not self.drafting:
-            raise ValueError("DSpark proposal head quantization requires drafting")
+        if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and (
+                not self.drafting or self.draft_tokens < 1):
+            raise ValueError("DSpark proposal head quantization requires drafting with positive draft depth")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -431,7 +432,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         prefill_capacities=prefills, free_device_bytes=free, total_device_bytes=total,
         allocated_tensor_bytes=torch.cuda.memory_allocated(device),
         reserved_tensor_bytes=torch.cuda.memory_reserved(device), headroom_bytes=config.headroom_bytes,
-        tuning=tuning, compiled_decoder=config.compile_decoder)
+        tuning=tuning, compiled_decoder=config.compile_decoder,
+        draft_head_quantization=config.draft_head_quantization,
+        markov_head_quantization=config.markov_head_quantization)
     # Each decoder layer's weights form one stable payload; vocabulary shards, norms and the output query share misc.
     components = ("embedding", "embedding_norm", "final_norm", "output_query", "unembedding", "draft", "vision")
     if weights.cross_pass_queries_t is not None:
