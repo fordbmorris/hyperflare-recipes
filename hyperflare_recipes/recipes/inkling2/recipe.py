@@ -10,7 +10,11 @@ from ignition.declaration import Checkpoint, RankCosts, RankUsage, Recipe, Sampl
 from ignition.parameters import RecipeParameters, SpeculationParameters, VisionParameters
 from ignition.preparation.bootstrap import common_preparation_kwargs
 
-from hyperflare_recipes.parameters import DraftQuantizationParameters, NativeDenseActivationsParameters
+from hyperflare_recipes.parameters import (
+    DraftQuantizationParameters,
+    NativeDenseActivationsParameters,
+    OnlineMXFP8Parameters,
+)
 
 from .frontend import SAMPLING_DEFAULTS
 
@@ -21,6 +25,7 @@ class Inkling2Parameters(RecipeParameters):
 
     native_dense_activations: NativeDenseActivationsParameters = NativeDenseActivationsParameters()
     draft_quantization: DraftQuantizationParameters | None = None
+    online_mxfp8: OnlineMXFP8Parameters | None = None
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -68,6 +73,12 @@ RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prep
             draft_head_choices=("nvfp4", "mxfp8"),
             markov_head_choices=("fp8",),
         ),
+        # Online MXFP8 converts DSpark's qkv, output, and recurrent context projections (`dspark` scope only;
+        # target attention and vocabulary shards retain checkpoint BF16).
+        online_mxfp8=OnlineMXFP8Parameters(
+            default_scope="dspark",
+            supported_scopes=("dspark", "all"),
+        ),
     ),
     ranks=MappingProxyType({4: RankCosts(31_293_440, 655_360, 5 << 30)}),
     plain_ranks=MappingProxyType({4: RankCosts(26_935_296, 524_288, 5 << 30)}))
@@ -85,7 +96,8 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
         draft_quantization=DraftQuantizationParameters(
             draft_head_choices=("nvfp4", "mxfp8"),
             markov_head_choices=("nvfp4",),
-        )),
+        ),
+        online_mxfp8=None),
     checkpoints=(Checkpoint(alias="inkling-2-mini", repository="thinkingmachines/Inkling-2-Mini",
         revision="ed40e7da625f594fc9c4990f5f66be24873c22d7", architecture="Inkling2LoopForConditionalGeneration",
         stored_bytes=19_525_870_752, device_bytes=20_263_810_112, draft_bytes=737_939_360),),
