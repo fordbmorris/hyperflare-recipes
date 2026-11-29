@@ -276,3 +276,18 @@ def test_inkling_online_mxfp8_dspark_scope_reaches_plan_and_preparation(monkeypa
     config = captured.pop()
     assert config.online_mxfp8 is online
     assert config.online_mxfp8_scope == expected_scope
+
+
+@pytest.mark.parametrize("chunk,expected", [
+    (256, ()),
+    (512, (512,)),
+    (4096, (4096,)),
+    (8192, (8192,)),
+])
+def test_inkling_terminal_prefill_catalog_split(chunk, expected):
+    from hyperflare_recipes.recipes.inkling2.bootstrap import _terminal_prefill_capacities
+    from ignition.components.capacity import prefill_capacities
+
+    caps = prefill_capacities(chunk)
+    assert _terminal_prefill_capacities(caps, has_terminal_op=False) == ()
+    assert _terminal_prefill_capacities(caps, has_terminal_op=True) == expected
