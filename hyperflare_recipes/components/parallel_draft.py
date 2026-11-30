@@ -717,9 +717,10 @@ class PreparedParallelDraftRound:
                     copy_kwargs = dict(copy_active=copy_active, copy_tokens=copy_tokens) if fused_copy else {}
                     proposal_steps = getattr(self.full_proposal, "active_steps", w - 1)
                     # When the recurrent head exposes `project_context`, the draft states and target
-                    # context do not depend on the draws: project them once before the step loop.
+                    # context do not depend on the draws: project all prepared block positions once
+                    # before the step loop even when packed verification caps active_steps < w - 1.
                     fixed = (self.recurrent.project_context(
-                        hidden[:, o.logit_offset:o.logit_offset + proposal_steps], context)
+                        hidden[:, o.logit_offset:o.logit_offset + w - 1], context)
                         if hasattr(self.recurrent, "project_context") else None)
                     for index in range(proposal_steps):
                         if fixed is not None:
