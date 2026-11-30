@@ -561,6 +561,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()
+    if weights.scale_scratch:
+        weights_bytes = max(0, weights_bytes - sum(t.nbytes for t in weights.scale_scratch))
+        weights = replace(weights, scale_scratch=())
+        torch.cuda.empty_cache()
     graphs, compiled = capture_forwards(forwards, signatures, session=session, device=device, stream=stream,
         pool=graph_pool, collective=runtime, coordinator=coordinator, compile_decoder=config.compile_decoder,
         progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
