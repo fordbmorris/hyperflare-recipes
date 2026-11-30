@@ -1162,3 +1162,21 @@ def test_pipelined_nonterminal_no_mtp_cuda_graph_capture_joins_aux_stream(split_
         for k, want in expected_histories.items():
             assert torch.equal(stacks[1][1][k], want), f"CUDA graph replay history mismatch at {k} (split_moe={split_moe})"
 
+
+def test_attention_projection_activation_mode_policy():
+    from hyperflare_recipes.recipes.inkling2.attention import attention_projection_activation_mode
+
+    # Wide prefill projections (local QKV 3792, global proj0 3280, O 4608) at M>=2048 use native W8A8.
+    for tokens in (2048, 4096, 8192):
+        for width in (1536, 3280, 3792, 4608):
+            assert attention_projection_activation_mode(mode="prefill", tokens=tokens, out_features=width) == "quantized"
+        # Narrow global K/V+lags (264) stays in A16.
+        assert attention_projection_activation_mode(mode="prefill", tokens=tokens, out_features=264) == "a16"
+    # Short prefill (<2048) and all decode/verify capacities retain A16.
+    for tokens in (1, 64, 512, 1024):
+        assert attention_projection_activation_mode(mode="prefill", tokens=tokens, out_features=3792) == "a16"
+    for mode in ("decode", "verify"):
+        for tokens in (1, 8, 32, 64, 2048):
+            assert attention_projection_activation_mode(mode=mode, tokens=tokens, out_features=3792) == "a16"
+
+

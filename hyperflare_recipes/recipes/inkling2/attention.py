@@ -49,6 +49,25 @@ from ignition.preparation.rebuild_manifest import weight_container
 
 RELATIVE_RANK = 16
 _MAX_RELATIVE_PREFILL_BIAS_BYTES = 512 << 20
+_QUANTIZED_PREFILL_MIN_TOKENS = 2048
+_QUANTIZED_PREFILL_MIN_OUT_FEATURES = 1536
+
+
+def attention_projection_activation_mode(*, mode: str, tokens: int, out_features: int) -> str:
+    """Select native MXFP8 W8A8 for wide prefill projections and A16 otherwise.
+
+    Wide prefill attention projections (`N >= 1536`, `M >= 2048`, i.e., fused QKV/gate and output
+    projections) execute 1.34x-2.06x faster via native SM121 MXFP8 W8A8 than A16 weight dequant +
+    BF16 cuBLASLt, whereas narrow global K/V+lags projections (`N = 264`) stay faster in A16 and
+    decode/verify/short-prefill (`M < 2048`) retain BF16 activations.
+    """
+    if (
+        mode == "prefill"
+        and tokens >= _QUANTIZED_PREFILL_MIN_TOKENS
+        and out_features >= _QUANTIZED_PREFILL_MIN_OUT_FEATURES
+    ):
+        return "quantized"
+    return "a16"
 
 
 def _ring_4d(rings, ring_len, kv_heads, dim):
@@ -248,7 +267,9 @@ class PreparedAttention(torch.nn.Module):
         source = example("inkling.attention.source", (tokens, text.hidden))
         self.projections = tuple(prepare_projection(source, weight,
             example(f"inkling.attention.projection{index}", (tokens, width)), session=session,
-            name=f"{name}.projection{index}", workspace=workspace, activation_mode="a16").functional(session=session)
+            name=f"{name}.projection{index}", workspace=workspace,
+            activation_mode=attention_projection_activation_mode(mode=mode, tokens=tokens, out_features=width),
+            ).functional(session=session)
             for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True)))
         attended = example("inkling.attention.attended", (tokens, self.heads * self.dim))
         if not isinstance(weights.output, torch.Tensor):
@@ -256,7 +277,9 @@ class PreparedAttention(torch.nn.Module):
             partial_dtype = torch.bfloat16
         self.output_projection = prepare_projection(attended, weights.output,
             example("inkling.attention.partial", (tokens, text.hidden), partial_dtype),
-            session=session, name=f"{name}.output", workspace=workspace, activation_mode="a16").functional(session=session)
+            session=session, name=f"{name}.output", workspace=workspace,
+            activation_mode=attention_projection_activation_mode(mode=mode, tokens=tokens, out_features=text.hidden),
+            ).functional(session=session)
         query = example("inkling.attention.query", (tokens, self.heads, self.dim))
         output = example("inkling.attention.output", (tokens, self.heads, self.dim))
         sink = example("inkling.attention.sink", (tokens, self.heads), torch.float32)
