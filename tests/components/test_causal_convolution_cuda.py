@@ -150,3 +150,68 @@ def test_verification_history_snapshot_survives_until_separate_commit(heads):
     assert torch.equal(output.cpu(), expected)
     assert torch.equal(previous.cpu(), snapshot)
     assert torch.equal(history.cpu(), updated)
+
+
+@pytest.mark.parametrize("channels,heads,requests,weight_dtype", [
+    (4608, 0, 1, torch.float32),
+    (4608, 0, 8, torch.float32),
+    (4608, 0, 32, torch.bfloat16),
+    (256, 2, 1, torch.bfloat16),
+    (256, 2, 16, torch.float32),
+    (257, 0, 5, torch.bfloat16),
+])
+@torch.no_grad()
+def test_decode_forward_and_commit_bit_exact_and_single_graph_node(channels, heads, requests, weight_dtype):
+    from ignition import runtime_patches
+    from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution
+
+    runtime_patches.apply()
+    device = torch.device("cuda:0")
+    torch.manual_seed(913 + channels + requests)
+    lengths = torch.ones(requests, dtype=torch.int32, device=device)
+    if requests >= 4:
+        lengths[1] = 0
+        lengths[-1] = 0
+    begins = torch.cat((torch.zeros(1, dtype=torch.int32, device=device), lengths.cumsum(0).int()))
+    starts = torch.arange(requests, dtype=torch.int32, device=device)
+    state_rows = torch.arange(requests, dtype=torch.int64, device=device) + 1
+    req_ids = torch.full((requests,), -1, dtype=torch.int32, device=device)
+    positions = torch.full((requests,), -1, dtype=torch.int32, device=device)
+    tok = 0
+    for r in range(requests):
+        if int(lengths[r].item()) > 0:
+            req_ids[tok] = r
+            positions[tok] = starts[r]
+            tok += 1
+    metadata = SimpleNamespace(
+        lengths=lengths, starts=starts, query_start_loc=begins,
+        state_rows=state_rows, requests=req_ids, positions=positions,
+    )
+    source = torch.randn(requests, channels + 13, dtype=torch.bfloat16, device=device)[:, :channels]
+    backing = torch.randn(requests + 4, 3 * channels + 16, dtype=torch.bfloat16, device=device)
+    history = backing[:, :3 * channels].view(requests + 4, 3, channels)
+    original = history.clone()
+    padding = backing[:, 3 * channels:].clone()
+    weight = torch.randn((4, channels) if heads else (channels, 1, 4), dtype=weight_dtype, device=device)
+    dynamic = (
+        torch.randn(requests, heads * 4 + 3, dtype=torch.bfloat16, device=device)[:, :heads * 4]
+        .view(requests, heads, 4)
+        if heads else None
+    )
+    operation = PreparedCausalConvolution(weight, history, dynamic_heads=heads)
+    # Warm up and capture single-node CUDA graph.
+    _ = operation.forward_and_commit(source, metadata, dynamic=dynamic)
+    history.copy_(original)
+    graph = torch.cuda.CUDAGraph(keep_graph=True)
+    with torch.cuda.graph(graph):
+        output = operation.forward_and_commit(source, metadata, dynamic=dynamic)
+    graph.instantiate()
+    assert _nodes(graph) == 1
+    history.copy_(original)
+    output.fill_(float("nan"))
+    graph.replay()
+    torch.cuda.synchronize()
+    expected, _, updated = _reference(source, weight, original, metadata, dynamic, lengths)
+    assert torch.equal(output.cpu(), expected)
+    assert torch.equal(history.cpu(), updated)
+    assert torch.equal(backing[:, 3 * channels:], padding)

@@ -520,13 +520,18 @@ class PreparedAttention(torch.nn.Module):
                                scale=self.weights.relative_clip_scale, tau=tau)
         key_raw, value_raw = parts["key"], parts["value"]
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
-        key, key_previous = self.key_convolution(key_raw, m,
-            dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
-        value, value_previous = self.value_convolution(value_raw, m,
-            dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
-        if self.mode != "verify":
-            self.key_convolution.commit(key_previous, key_raw, m)
-            self.value_convolution.commit(value_previous, value_raw, m)
+        key_dynamic = None if self.local else parts["key_lags"].reshape(dynamic_shape)
+        value_dynamic = None if self.local else parts["value_lags"].reshape(dynamic_shape)
+        if self.mode == "decode" and tokens == m.state_rows.numel():
+            key = self.key_convolution.forward_and_commit(key_raw, m, dynamic=key_dynamic)
+            value = self.value_convolution.forward_and_commit(value_raw, m, dynamic=value_dynamic)
+            key_previous = value_previous = None
+        else:
+            key, key_previous = self.key_convolution(key_raw, m, dynamic=key_dynamic)
+            value, value_previous = self.value_convolution(value_raw, m, dynamic=value_dynamic)
+            if self.mode != "verify":
+                self.key_convolution.commit(key_previous, key_raw, m)
+                self.value_convolution.commit(value_previous, value_raw, m)
         key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
         value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
         sink = (
