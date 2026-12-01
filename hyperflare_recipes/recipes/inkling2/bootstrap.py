@@ -42,11 +42,19 @@ from .decoder import PreparedDecoder, Scratch
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE
+from ignition.preparation import runtime_core_pb2 as contract_proto
 from ignition.preparation.bootstrap import BasePreparationConfig, validate_host_topology
 
 
 def _default_parameters() -> Inkling2Parameters:
     return replace(RECIPE.parameters, autotune_effort="off", compiled_forwards=False)
+
+
+def _terminal_prefill_capacities(prefill_capacities: tuple[int, ...], *, has_terminal_op: bool) -> tuple[int, ...]:
+    """Select chunk capacities that split into non-terminal prefill and terminal_prefill graphs."""
+    if not has_terminal_op or not prefill_capacities or prefill_capacities[-1] < 512:
+        return ()
+    return (prefill_capacities[-1],)
 
 
 @dataclass(frozen=True)
@@ -337,24 +345,33 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 speculation_enabled=enabled, packed_token_capacity=packed)
 
         forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+        terminal_capacities = set(_terminal_prefill_capacities(
+            prefills, has_terminal_op=hasattr(contract_proto, "TERMINAL_PREFILL"),
+        ))
         for enabled in serving_modes(config.drafting, config.mtp_only):
             mode_weights = weights if enabled else replace(weights, draft=None)
             suffix = "-no-mtp" if config.drafting and not enabled else ""
             for mode, sizes in (("prefill", reversed(prefills)), ("decode", () if enabled else reversed(batches))):
                 for capacity in sizes:
                     rows = 1 if mode == "prefill" else capacity
-                    name = f"{mode}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = Metadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decode_storage
-                    decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                        mode=mode, session=session, workspace=arena, name=name, **collectives)
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
-                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=speculation.forwards.context if enabled else None)
-                    fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
-                    add(name, forward, mode, rows, capacity if mode == "prefill" else 1, fields, enabled)
+                    variants = (
+                        (("prefill", f"prefill{capacity}" + suffix, False),
+                         ("terminal_prefill", f"terminal_prefill{capacity}" + suffix, True))
+                        if mode == "prefill" and capacity in terminal_capacities
+                        else ((mode, f"{mode}{capacity}" + (suffix if mode == "prefill" else ""), True),)
+                    )
+                    for kind, name, sample in variants:
+                        m = Metadata.allocate(capacity, rows, blocks, device)
+                        storage = prefill_storage if mode == "prefill" else decode_storage
+                        decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
+                            mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
+                        batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
+                            validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
+                        forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
+                            coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                            context_factory=speculation.forwards.context if enabled else None, sample=sample)
+                        fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
+                        add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
         if speculation is not None:
             from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
             for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
@@ -406,7 +423,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         pool=graph_pool, collective=runtime, coordinator=coordinator, compile_decoder=config.compile_decoder,
         progress=progress, cache_root=config.kernel_cache, retain_graphs=config.retain_graphs,
         materialize=pool.clear_for_preparation, warmup_storage=core_storage,
-        compile_kinds=("prefill", "decode", "resume", "init", "restore", "snapshot", "speculative", "vision"))
+        compile_kinds=("prefill", "terminal_prefill", "decode", "resume", "init", "restore", "snapshot", "speculative", "vision"))
     session.freeze()
     pool.clear_for_preparation()
     torch.cuda.synchronize(device)
