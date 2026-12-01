@@ -74,15 +74,19 @@ class ModelWeights:
     def load(cls, manifest, device, *, shard, progress=None, drafting=True, vision=True, layers=None,
              draft_head_quantization=None, markov_head_quantization=None,
              speculative_method="dspark", draft_snapshot=None, draft_body_quantization=None,
-             online_mxfp8=False, mxfp8_vocabulary_head=False, expert_scale_compression=None):
+             online_mxfp8=False, mxfp8_vocabulary_head=False, expert_scale_compression=None,
+             a16_max_tokens=None):
         before = torch.cuda.memory_allocated(device)
         loader_type = InklingWeightLoader
         if "model.llm.embed.weight" in manifest.tensors:
             from .mini_weights import MiniWeightLoader
             loader_type = MiniWeightLoader
-        with loader_type(manifest, device, shard=shard, progress=progress, vision=vision,
-                         online_mxfp8=online_mxfp8,
-                         expert_scale_compression=expert_scale_compression) as loader:
+        loader_kwargs = dict(shard=shard, progress=progress, vision=vision,
+                             online_mxfp8=online_mxfp8,
+                             expert_scale_compression=expert_scale_compression)
+        if loader_type is InklingWeightLoader:
+            loader_kwargs["a16_max_tokens"] = a16_max_tokens
+        with loader_type(manifest, device, **loader_kwargs) as loader:
             c = loader.config
             count = c.text.layers if layers is None else layers
             if type(count) is not int or not 1 <= count <= c.text.layers:
@@ -153,7 +157,7 @@ class ModelWeights:
 
 class InklingWeightLoader(DirectWeightLoader):
     def __init__(self, manifest, device, *, shard, progress=None, vision=True,
-                 online_mxfp8=False, expert_scale_compression=None):
+                 online_mxfp8=False, expert_scale_compression=None, a16_max_tokens=None):
         super().__init__(manifest, device, progress=progress)
         self.config = ModelConfig.load(manifest.snapshot)
         self.config.validate_shard(shard)
@@ -162,6 +166,7 @@ class InklingWeightLoader(DirectWeightLoader):
         self.shard, self.vision = shard, vision
         self.online_mxfp8 = bool(online_mxfp8)
         self.expert_scale_compression = expert_scale_compression
+        self.a16_max_tokens = a16_max_tokens
 
     @cached_property
     def scale_scratch(self):
@@ -236,7 +241,7 @@ class InklingWeightLoader(DirectWeightLoader):
         else:
             router = persistent_copy(router)
         return LayerWeights(attention,
-            load_experts(self, index, shard=s, scale_compression=self.expert_scale_compression,
+            load_experts(self, index, shard=s, a16_max_tokens=self.a16_max_tokens, scale_compression=self.expert_scale_compression,
                          scale_scratch=self.scale_scratch or None),
             router,
             self.load_tensor(prefix + ".mlp.gate.e_score_correction_bias"),

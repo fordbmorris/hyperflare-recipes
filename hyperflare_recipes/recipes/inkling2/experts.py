@@ -35,13 +35,38 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compression=None, scale_scratch=None):
+DEFAULT_PREFILL_A16_MAX_TOKENS = 64
+# On SM121 (NVIDIA GB10 / DGX Spark), Inkling 2 Small prefill capacities up to 2048 tokens
+# average at most 42.7 tokens per expert (384 routed experts, top_k=8, under one M=64 tile)
+# and remain weight-bandwidth bound, so running W4A16 avoids static-calibrated W4A4 activation
+# quantization error and A4 atomic reduction variance while keeping the W4A16 workspace (186 MiB)
+# inside the existing W4A4 8192-token workspace (224 MiB) with zero additional device memory.
+SM121_PREFILL_A16_MAX_TOKENS = 2048
+PREFILL_A16_MAX_TOKENS = SM121_PREFILL_A16_MAX_TOKENS
+
+
+def default_prefill_a16_max_tokens(device=None) -> int:
+    """Return the default prefill W4A16 token cutoff for the target CUDA device.
+
+    SM121 (GB10) defaults to 2048 tokens; compute-bound architectures (e.g., SM120 / GB202)
+    and non-CUDA callers retain the existing 64-token default unchanged.
+    """
+    if device is not None and torch.cuda.is_available():
+        target = torch.device(device)
+        if target.type == "cuda" and torch.cuda.get_device_capability(target) == (12, 1):
+            return SM121_PREFILL_A16_MAX_TOKENS
+    return DEFAULT_PREFILL_A16_MAX_TOKENS
+
+
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=None, scale_compression=None, scale_scratch=None):
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts
         return load_mini_experts(loader, layer_index, shard=shard)
     if type(layer_index) is not int or not 0 <= layer_index < 48:
         raise ValueError("Inkling2 expert layer index must be in [0, 48)")
+    if a16_max_tokens is None:
+        a16_max_tokens = default_prefill_a16_max_tokens(getattr(loader, "device", None))
     prefixes = tuple(f"model.language_model.layers.{layer_index}.mlp.experts.{expert}" for expert in range(384))
     return loader.load_fp4_experts(
         prefixes, hidden_size=4608, intermediate_size=2304,

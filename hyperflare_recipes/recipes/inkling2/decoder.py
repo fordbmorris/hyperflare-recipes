@@ -29,6 +29,7 @@ from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import LayerCache, PreparedAttention, VerifyBatchSlabs, batched_retain_kv_fp8
 from .pool import KV_DTYPE
+from .experts import DEFAULT_PREFILL_A16_MAX_TOKENS, default_prefill_a16_max_tokens
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
@@ -49,6 +50,20 @@ class Scratch:
 
     def rows(self, tokens, samples):
         return type(self)(self.logits[:samples], self.local_logits[:samples], tokens)
+
+
+def expert_activation_mode(*, mode: str, tokens: int,
+                           prefill_a16_max_tokens: int = DEFAULT_PREFILL_A16_MAX_TOKENS) -> str:
+    """Select routed-expert activation precision from graph mode and static token capacity.
+
+    Decode and verification graphs run W4A16 (`a16`). Prefill graphs run W4A16 up to
+    `prefill_a16_max_tokens` (inclusive) and calibrated W4A4 (`a4`) above that threshold.
+    """
+    if type(prefill_a16_max_tokens) is not int or prefill_a16_max_tokens < 0:
+        raise ValueError("prefill_a16_max_tokens must be a nonnegative integer")
+    if mode != "prefill":
+        return "a16"
+    return "a16" if tokens <= prefill_a16_max_tokens else "a4"
 
 
 def reduction_dtype(runtime):
@@ -84,11 +99,12 @@ class VerifyBatchPlan:
 
 class PreparedLayer(torch.nn.Module):
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
-                 session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None):
+                 session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None, prefill_a16_max_tokens=DEFAULT_PREFILL_A16_MAX_TOKENS):
         super().__init__()
         self.layer, self.weights, self.text, self.mode = layer, weights, text, mode
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
         self.rows, self.route_gather = rows, route_gather
+        self.prefill_a16_max_tokens = prefill_a16_max_tokens
         cache_layer = layer if cache_layer is None else cache_layer
         self.cache_layer = cache_layer
         attn_out_dtype = torch.bfloat16 if reduction is None else reduction_dtype
@@ -130,10 +146,12 @@ class PreparedLayer(torch.nn.Module):
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        del tokens
+        activation_mode = expert_activation_mode(
+            mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+        )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
-            example("partial", source.shape), session=session, name=name + ".experts",
-            workspace=workspace, activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+            example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
+            activation_mode=activation_mode).functional(session=session)
 
     def _reduce_hidden(self, partial):
         if self.reduction is None:
@@ -241,7 +259,7 @@ class PreparedDecoder:
 
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
-                 vocabulary_parallel=False, compact_logits=False, sample=True, row_shard_prefill=False, **kwargs):
+                 vocabulary_parallel=False, compact_logits=False, sample=True, row_shard_prefill=False, prefill_a16_max_tokens=None, **kwargs):
         del tables, kwargs
         if compact_logits and not vocabulary_parallel:
             raise ValueError("Inkling 2 compact_logits requires vocabulary_parallel=True")
@@ -254,6 +272,8 @@ class PreparedDecoder:
         self.need_output = self.sample or weights.draft is not None
         text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
         device = weights.embedding.device
+        if prefill_a16_max_tokens is None:
+            prefill_a16_max_tokens = default_prefill_a16_max_tokens(device)
         examples = {} if examples is None else examples
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "inkling.decoder." + role, shape, dtype, device)
@@ -276,7 +296,7 @@ class PreparedDecoder:
         self.rows = rows
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
-            rows=rows, route_gather=route_gather)
+            rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens)
             for index, layer in enumerate(weights.layers)]
         head_cols = head_rows(weights.head)
         if self.sample:

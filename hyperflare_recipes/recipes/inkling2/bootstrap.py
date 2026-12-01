@@ -49,6 +49,7 @@ from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
 from .vocabulary import head_rows
+from .experts import default_prefill_a16_max_tokens
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE, resolve_speculative_method
@@ -75,6 +76,7 @@ class PreparationConfig(BasePreparationConfig):
     context: int = 1048576
     decoder_layers: int | None = None
     draft_snapshot: Path | None = None
+    prefill_a16_max_tokens: int | None = None
     benchmark_selection: object | None = None
 
     @property
@@ -212,6 +214,8 @@ class PreparationConfig(BasePreparationConfig):
                 raise ValueError("--row-shard-prefill requires tensor parallelism")
             if self.hosts is None or len(set(self.hosts)) < 2:
                 raise ValueError("--row-shard-prefill requires multi-host RoCE tensor parallelism")
+        if self.prefill_a16_max_tokens is not None and (type(self.prefill_a16_max_tokens) is not int or self.prefill_a16_max_tokens < 0):
+            raise ValueError("Inkling 2 prefill W4A16 token cutoff must be a nonnegative integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -374,6 +378,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
     if config.kv_cache_dtype == "nvfp4" and text.head_dim != NVFP4_HEAD_DIM:
         raise ValueError(f"Inkling 2 --kv-cache-dtype nvfp4 requires head_dim={NVFP4_HEAD_DIM}, got {text.head_dim}")
+    prefill_a16_max_tokens = (default_prefill_a16_max_tokens(device)
+                              if config.prefill_a16_max_tokens is None else config.prefill_a16_max_tokens)
     with phase(progress, "Load weights"):
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
@@ -384,7 +390,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     draft_body_quantization=config.draft_body_quantization,
                                     online_mxfp8=config.online_mxfp8,
                                     mxfp8_vocabulary_head=config.mxfp8_vocabulary_head,
-                                    expert_scale_compression=config.expert_scale_compression)
+                                    expert_scale_compression=config.expert_scale_compression,
+                                    a16_max_tokens=prefill_a16_max_tokens)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
     if torch.cuda.get_device_properties(device).is_integrated:
@@ -519,7 +526,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         storage = prefill_storage if mode == "prefill" else decode_storage
                         decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                            mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
+                            mode=mode, session=session, workspace=arena, name=name, sample=sample,
+                            prefill_a16_max_tokens=prefill_a16_max_tokens, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         ctx_factory = (prefill_context_factory if mode == "prefill" else speculation.forwards.context) if enabled else None
