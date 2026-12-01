@@ -3,7 +3,6 @@
 
 """Prepare Inkling 2 text, vision and complete DSpark generation graphs."""
 
-import contextlib
 import hashlib
 import json
 from dataclasses import dataclass, field, replace
@@ -234,21 +233,25 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     text = (model.text if config.decoder_layers is None else model.text.prefix(config.decoder_layers)).cache_config
     if not text.global_layers:
         raise ValueError("a decoder-layer prefix must include a global-attention layer, whose K/V use pages")
-    with phase(progress, "Load weights"):
+    with phase(progress, "Load weights"), core_storage.transient():
         weights = ModelWeights.load(manifest, device, shard=shard, layers=config.decoder_layers,
                                     progress=progress, drafting=config.drafting, vision=config.vision,
                                     draft_head_quantization=config.draft_head_quantization,
                                     markov_head_quantization=config.markov_head_quantization)
         weights_bytes = torch.cuda.memory_allocated(device)
+    page_cache_paths = ()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
+        from .config import DRAFT_FILE
 
         # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
-        release_page_cache(manifest.shard_paths)
+        page_cache_paths = (*manifest.shard_paths, *(
+            (snapshot / DRAFT_FILE,) if config.drafting and (snapshot / DRAFT_FILE).is_file() else ()
+        ))
+        release_page_cache(page_cache_paths)
     del manifest
     release_unused()
-    transient = contextlib.ExitStack()
-    transient.enter_context(core_storage.transient())
+    torch.cuda.empty_cache()
     geometry = RankGeometry.of(text, world)
     draft = model.draft if config.drafting else None
     layout = continuation_layout(text, geometry, draft)
@@ -261,6 +264,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     state_rows = slots + snapshots
     pages = -(-config.prefill_chunk_size // PAGE_TOKENS) + 2 * slots
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
+    if page_cache_paths:
+        # Rank zero serves checkpoint ranges to peers while waiting at the barrier above; drop again.
+        release_page_cache(page_cache_paths)
     vocabulary = text.valid_vocabulary
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.allocate(text, geometry, state_rows + 1, pages, device, storage=core_storage,
@@ -319,86 +325,94 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     forwards, signatures = {}, {}
     prefills, batches = prefill_capacities(config.prefill_chunk_size), batch_capacities(config.max_active)
     examples = {}
-    prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
-    decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
-    collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                       vision_state=vision_state, examples=examples)
-    speculation = None
-    if config.drafting:
-        from .dspark import SpeculativePreparation
-        speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage, decoder=decoder_type,
-            completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
-            collectives=collectives, draft_tokens=config.draft_tokens, sampling_runtime=sampling_runtime,
-            logprob_runtime=logprob_runtime)
-    with phase(progress, "Construct graph catalog"):
-        def add(name, forward, kind, rows, tokens, fields, enabled=None, packed=0):
-            forwards[name] = forward
-            signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields),
-                speculation_enabled=enabled, packed_token_capacity=packed)
+    with core_storage.transient():
+        decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
+        collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
+                           vision_state=vision_state, examples=examples)
+        speculation = None
+        if config.drafting:
+            from .dspark import SpeculativePreparation
+            speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage, decoder=decoder_type,
+                completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
+                collectives=collectives, draft_tokens=config.draft_tokens, sampling_runtime=sampling_runtime,
+                logprob_runtime=logprob_runtime)
+        with phase(progress, "Construct graph catalog"):
+            def add(name, forward, kind, rows, tokens, fields, enabled=None, packed=0):
+                forwards[name] = forward
+                signatures[name] = GraphSignature(kind, rows, tokens, tuple(fields),
+                    speculation_enabled=enabled, packed_token_capacity=packed)
 
-        forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
-        for enabled in serving_modes(config.drafting, config.mtp_only):
-            mode_weights = weights if enabled else replace(weights, draft=None)
-            suffix = "-no-mtp" if config.drafting and not enabled else ""
-            for mode, sizes in (("prefill", reversed(prefills)), ("decode", () if enabled else reversed(batches))):
-                for capacity in sizes:
-                    rows = 1 if mode == "prefill" else capacity
-                    name = f"{mode}{capacity}" + (suffix if mode == "prefill" else "")
-                    m = Metadata.allocate(capacity, rows, blocks, device)
-                    storage = prefill_storage if mode == "prefill" else decode_storage
-                    decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                        mode=mode, session=session, workspace=arena, name=name, **collectives)
-                    batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
-                        validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                    forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
-                        coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                        context_factory=speculation.forwards.context if enabled else None)
-                    fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
-                    add(name, forward, mode, rows, capacity if mode == "prefill" else 1, fields, enabled)
+            forward_inputs = (*inputs.buffers(), "sampling_grammar_mask")
+            with core_storage.transient():
+                prefill_storage = Scratch.allocate(model, shard, config.prefill_chunk_size, 1, device)
+                for enabled in serving_modes(config.drafting, config.mtp_only):
+                    mode_weights = weights if enabled else replace(weights, draft=None)
+                    suffix = "-no-mtp" if config.drafting and not enabled else ""
+                    for mode, sizes in (("prefill", reversed(prefills)), ("decode", () if enabled else reversed(batches))):
+                        for capacity in sizes:
+                            rows = 1 if mode == "prefill" else capacity
+                            name = f"{mode}{capacity}" + (suffix if mode == "prefill" else "")
+                            m = Metadata.allocate(capacity, rows, blocks, device)
+                            storage = prefill_storage if mode == "prefill" else decode_storage
+                            decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
+                                mode=mode, session=session, workspace=arena, name=name, **collectives)
+                            batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
+                                validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
+                            forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
+                                coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
+                                context_factory=speculation.forwards.context if enabled else None)
+                            fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
+                            add(name, forward, mode, rows, capacity if mode == "prefill" else 1, fields, enabled)
+                prefill_storage = storage = None
+            if speculation is not None:
+                from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
+                for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
+                    name = f"speculative{batch}x{width}-tokens{packed}"
+                    forward = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed)
+                    forward.prepare()
+                    add(name, forward, "speculative", batch, width, forward_inputs, True, packed)
+            row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
+            for enabled in serving_modes(config.drafting, config.mtp_only):
+                suffix = "-no-mtp" if config.drafting and not enabled else ""
+                for capacity in reversed(batches):
+                    name = f"resume{capacity}" + suffix
+                    forward = InklingResume(weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
+                        runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
+                        session=session, name=name, workspace=arena)
+                    add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
+                    for mode in ("init", "restore", "snapshot"):
+                        name = f"{mode}{capacity}" + suffix
+                        forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
+                            runtime=runtime, coordinator=coordinator, session=session, name=name, capacity=capacity,
+                            admission_buffers=admission, draft_state=enabled)
+                        fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
+                        add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
+            if patches:
+                from transformers.models.inkling2.configuration_inkling2 import Inkling2VisionConfig
+                from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
+                from .vision import PreparedVision, VisionMetadata, VisionScratch
+                from .vision_state import PreparedVisionGeneration
+                raw = json.loads((snapshot / "config.json").read_text())
+                vision_scratch = VisionScratch.allocate(max(patches), device, hidden=model.text.hidden)
+                for capacity in reversed(patches):
+                    with torch.device("meta"):
+                        module = Inkling2VisionModel(Inkling2VisionConfig.from_dict(
+                            raw["vision_config"], **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
+                    name = f"vision{capacity}"
+                    encoder = PreparedVision(module, vision_scratch.rows(capacity),
+                        VisionMetadata.allocate(capacity, 1, device), weights.vision,
+                        session=session, name=name, projection_workspace=arena, attention_workspace=arena)
+                    encoder.functional(session=session)
+                    forward = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
+                    add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
+                vision_scratch = None
         if speculation is not None:
-            from hyperflare_recipes.components.parallel_draft import PreparedParallelDraftRound
-            for batch, width, packed in sorted(config.speculative_round_shapes, key=lambda x: (x[2], x[0]), reverse=True):
-                name = f"speculative{batch}x{width}-tokens{packed}"
-                forward = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed)
-                forward.prepare()
-                add(name, forward, "speculative", batch, width, forward_inputs, True, packed)
-        row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
-        for enabled in serving_modes(config.drafting, config.mtp_only):
-            suffix = "-no-mtp" if config.drafting and not enabled else ""
-            for capacity in reversed(batches):
-                name = f"resume{capacity}" + suffix
-                forward = InklingResume(weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
-                    runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                    session=session, name=name, workspace=arena)
-                add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
-                for mode in ("init", "restore", "snapshot"):
-                    name = f"{mode}{capacity}" + suffix
-                    forward = PreparedMaintenance(mode, requests, pool, commands, inputs, completion, frame, sequence,
-                        runtime=runtime, coordinator=coordinator, session=session, name=name, capacity=capacity,
-                        admission_buffers=admission, draft_state=enabled)
-                    fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
-                    add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
-        for capacity in reversed(patches):
-            from transformers.models.inkling2.configuration_inkling2 import Inkling2VisionConfig
-            from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
-            from .vision import PreparedVision, VisionMetadata, VisionScratch
-            from .vision_state import PreparedVisionGeneration
-            raw = json.loads((snapshot / "config.json").read_text())
-            with torch.device("meta"):
-                module = Inkling2VisionModel(Inkling2VisionConfig.from_dict(
-                    raw["vision_config"], **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
-            name = f"vision{capacity}"
-            encoder = PreparedVision(module, VisionScratch.allocate(capacity, device, hidden=model.text.hidden),
-                VisionMetadata.allocate(capacity, 1, device), weights.vision,
-                session=session, name=name, projection_workspace=arena, attention_workspace=arena)
-            encoder.functional(session=session)
-            forward = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
-            add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
-    if speculation is not None:
-        speculation.release_examples()
-    examples.clear()
-    prefill_storage = decode_storage = None
-    with phase(progress, "Prepare and tune kernels") as stage, transient:
+            speculation.release_examples()
+        examples.clear()
+        decode_storage = None
+    release_unused()
+    torch.cuda.empty_cache()
+    with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient():
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)
     stream, graph_pool = torch.cuda.Stream(device=device), core_storage.graph_pool.id
     arena.release_preparation()

@@ -4,6 +4,7 @@
 """Inkling2 noncausal DSpark blocks and accepted target-feature context storage."""
 
 from dataclasses import dataclass
+from functools import partial
 
 import torch
 
@@ -16,6 +17,7 @@ from hyperflare_recipes.components.recurrent_proposal import PreparedRecurrentPr
 from hyperflare_recipes.components.rms_norm import PreparedRMSNorm
 from hyperflare_recipes.components.speculation import SpeculativeRngState
 from ignition.components.state import gather_rows, save_hidden
+from ignition.preparation.examples import declaration_tensor
 from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 from .dspark_state import context_slots, mix_features, rotary, stage_paged_tail, stage_window
@@ -33,7 +35,7 @@ def norm(source, weight, output, *, eps, session, name):
 class PreparedContext:
     """Overwrite accepted proposal positions with context projected from target taps."""
 
-    def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace=None, **kwargs):
+    def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace=None, examples=None, **kwargs):
         d, draft = weights.config.draft, weights.draft
         self.pool, self.alpha, self.window = pool, draft.alpha, d.window
         self.eps = d.text["rms_norm_eps"]
@@ -42,10 +44,11 @@ class PreparedContext:
         tokens, hidden = auxiliary.shape[0], weights.config.text["hidden_size"]
         kv_heads = d.kv_heads // weights.shard.world_size
         self.key_shape = (tokens, kv_heads, d.head_dim)
-        source = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=auxiliary.device)
-        kv = torch.empty((tokens, 2 * kv_heads * d.head_dim), dtype=torch.bfloat16, device=auxiliary.device)
-        key = torch.empty(self.key_shape, dtype=torch.bfloat16, device=auxiliary.device)
-        slots = torch.full((tokens,), -1, dtype=torch.int64, device=auxiliary.device)
+        device = auxiliary.device
+        source = declaration_tensor(examples, "inkling.dspark.context.source", (tokens, hidden), torch.bfloat16, device)
+        kv = declaration_tensor(examples, "inkling.dspark.context.kv", (tokens, 2 * kv_heads * d.head_dim), torch.bfloat16, device)
+        key = declaration_tensor(examples, "inkling.dspark.context.key", self.key_shape, torch.bfloat16, device)
+        slots = torch.full((tokens,), -1, dtype=torch.int64, device=device)
         self.stages = []
         for index, layer in enumerate(draft.layers):
             projection = UnquantizedProjection(source, layer.context_kv, kv,
@@ -281,7 +284,11 @@ class SpeculativePreparation:
         self.completion, self.frame, self.sequence = completion, frame, sequence
         self.session, self.workspace, self.collectives = session, workspace, collectives
         self.block_size, self.logit_offset = weights.config.draft.block_size, 1
-        self.forwards = DraftForwards(decoder, PreparedContext, PreparedDraft)
+        self.forwards = DraftForwards(
+            decoder,
+            partial(PreparedContext, examples=collectives.get("examples")),
+            PreparedDraft,
+        )
         self.vocabulary_parallel_sampling, self.markov_runtime = True, None
         self.sampling_runtime, self.logprob_runtime = sampling_runtime, logprob_runtime
         self.rng = SpeculativeRngState.allocate(pool.backing.device, capacity=requests.capacity)
