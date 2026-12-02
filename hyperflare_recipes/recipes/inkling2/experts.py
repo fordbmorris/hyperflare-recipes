@@ -35,7 +35,15 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=64):
+# Maximum prefill token capacity that executes routed experts in W4A16 (BF16 activations)
+# rather than static-calibrated W4A4 (FP4 activations). With 384 routed experts and top_k=8,
+# capacities up to 2048 average at most 42.7 tokens per expert (under one M=64 tile), staying
+# weight-bandwidth bound on SM121 while keeping the W4A16 byte workspace (186 MiB) inside the
+# W4A4 8192-token workspace (224 MiB) with zero additional device memory.
+PREFILL_A16_MAX_TOKENS = 2048
+
+
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_TOKENS):
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts

@@ -20,6 +20,7 @@ from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExpe
 from ignition.preparation.examples import declaration_tensor
 
 from .attention import LayerCache, PreparedAttention
+from .experts import PREFILL_A16_MAX_TOKENS
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows
 
@@ -40,6 +41,20 @@ class Scratch:
         return type(self)(self.logits[:samples], self.local_logits[:samples], tokens)
 
 
+def expert_activation_mode(*, mode: str, tokens: int,
+                           prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS) -> str:
+    """Select routed-expert activation precision from graph mode and static token capacity.
+
+    Decode and verification graphs run W4A16 (`a16`). Prefill graphs run W4A16 up to
+    `prefill_a16_max_tokens` (inclusive) and calibrated W4A4 (`a4`) above that threshold.
+    """
+    if type(prefill_a16_max_tokens) is not int or prefill_a16_max_tokens < 0:
+        raise ValueError("prefill_a16_max_tokens must be a nonnegative integer")
+    if mode != "prefill":
+        return "a16"
+    return "a16" if tokens <= prefill_a16_max_tokens else "a4"
+
+
 def reduction_dtype(runtime):
     """Element type of cross-rank hidden reductions: BF16 over RoCEnante, FP32 on one host."""
     return torch.bfloat16 if runtime is not None and _roce(runtime) else torch.float32
@@ -53,10 +68,12 @@ class ResidualState:
 
 class PreparedLayer(torch.nn.Module):
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
-                 session, workspace, name, examples=None, cache_layer=None):
+                 session, workspace, name, examples=None, cache_layer=None,
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS):
         super().__init__()
         self.layer, self.weights, self.text, self.mode = layer, weights, text, mode
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
+        self.prefill_a16_max_tokens = prefill_a16_max_tokens
         cache_layer = layer if cache_layer is None else cache_layer
         self.attention = PreparedAttention(layer, weights.attention, text, LayerCache.of(pool, cache_layer), metadata,
             mode=mode, tokens=tokens, session=session, workspace=workspace, name=name + ".attention", examples=examples,
@@ -91,10 +108,12 @@ class PreparedLayer(torch.nn.Module):
             session=session, name=name + ".mlp_input", addend=layer % text.residual_block != 0, examples=examples)
 
     def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
-        del tokens
+        activation_mode = expert_activation_mode(
+            mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
+        )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts", workspace=workspace,
-            activation_mode="a4" if mode == "prefill" else "a16").functional(session=session)
+            activation_mode=activation_mode).functional(session=session)
 
     def forward(self, state, metadata):
         w, t, m = self.weights, self.text, metadata
@@ -131,7 +150,7 @@ class PreparedLayer(torch.nn.Module):
 class PreparedDecoder:
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
-                 vocabulary_parallel=False, **kwargs):
+                 vocabulary_parallel=False, prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS, **kwargs):
         del tables, kwargs
         self.weights, self.pool, self.mode, self.scratch = weights, pool, mode, scratch
         self.vision_state, self.vocabulary_parallel = vision_state, vocabulary_parallel
@@ -146,7 +165,8 @@ class PreparedDecoder:
         self.reduce = PreparedChunkedAllReduce(partial, example("reduced", partial.shape, self.reduction_dtype),
             runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session)
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
-            session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples)
+            session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
+            prefill_a16_max_tokens=prefill_a16_max_tokens)
             for index, layer in enumerate(weights.layers)]
         self.logits = PreparedLogits(weights.head, text, weights.rank, tokens=samples,
                                      session=session, name=name + ".logits", examples=examples)

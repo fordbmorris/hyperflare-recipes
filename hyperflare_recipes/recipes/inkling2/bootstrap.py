@@ -39,6 +39,7 @@ from ignition.progress import phase
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .experts import PREFILL_A16_MAX_TOKENS
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
 from .recipe import Inkling2Parameters, RECIPE
@@ -57,6 +58,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
     decoder_layers: int | None = None
+    prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS
     benchmark_selection: object | None = None
 
     @property
@@ -117,6 +119,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError(f"unsupported DSpark Markov head quantization: {self.markov_head_quantization!r}")
         if (self.draft_head_quantization is not None or self.markov_head_quantization is not None) and not self.drafting:
             raise ValueError("DSpark proposal head quantization requires drafting")
+        if type(self.prefill_a16_max_tokens) is not int or self.prefill_a16_max_tokens < 0:
+            raise ValueError("Inkling 2 prefill W4A16 token cutoff must be a nonnegative integer")
         if self.snapshot_budget_bytes <= 0 or self.headroom_bytes < 0:
             raise ValueError("snapshot budget must be positive and headroom nonnegative")
         if self.vision:
@@ -347,7 +351,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     m = Metadata.allocate(capacity, rows, blocks, device)
                     storage = prefill_storage if mode == "prefill" else decode_storage
                     decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                        mode=mode, session=session, workspace=arena, name=name, **collectives)
+                        mode=mode, session=session, workspace=arena, name=name,
+                        prefill_a16_max_tokens=config.prefill_a16_max_tokens, **collectives)
                     batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                         validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                     forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,

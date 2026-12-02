@@ -133,3 +133,108 @@ def test_checkpoint_tp4_experts_share_a4_a16_storage_and_replay():
                       f"cosine={float(cosine):.8f} max_abs={float((actual - expected).abs().max()):.8f}")
                 assert relative < (.035 if mode == "a4" else .015), (mode, factor, float(relative))
                 assert cosine >= .9975, (mode, factor, float(cosine))
+
+
+@torch.no_grad()
+def test_prefill_a16_crossover_dispatch_determinism_and_decode_parity():
+    from ignition import runtime_patches
+    from ignition.preparation.checkpoint import inspect_indexed_checkpoint
+    from ignition.preparation.compilation import compile_forward
+    from ignition.preparation.scratch import ScratchArena
+    from ignition.preparation.tuning import RecordedPreparationSession
+    from hyperflare_recipes.components.moe import PreparedRoutedExperts
+    from hyperflare_recipes.components.parallel import TensorParallelShard
+    from hyperflare_recipes.components.weights import DirectWeightLoader
+    from hyperflare_recipes.recipes.inkling2.decoder import expert_activation_mode
+    from hyperflare_recipes.recipes.inkling2.experts import PREFILL_A16_MAX_TOKENS, load_experts
+
+    snapshot = os.getenv("FLARE_INKLING2_SNAPSHOT")
+    if snapshot is None:
+        pytest.skip("requires FLARE_INKLING2_SNAPSHOT")
+    runtime_patches.apply()
+    device = torch.device("cuda:0")
+    torch.cuda.set_device(device)
+    manifest = inspect_indexed_checkpoint(Path(snapshot))
+    root = "model.language_model.layers.0.mlp.experts"
+    with DirectWeightLoader(manifest, device, prefixes=(root + ".",)) as loader:
+        experts = load_experts(loader, 0, shard=TensorParallelShard(0, 4))
+    assert experts.plan.activation.a16_max_tokens == PREFILL_A16_MAX_TOKENS == 2048
+
+    max_tokens = 3072
+    generator = torch.Generator().manual_seed(1901)
+    source = (torch.randn(max_tokens, 4608, generator=generator) * 0.125).bfloat16().to(device)
+    ids = torch.stack([torch.randperm(384, generator=generator)[:8] for _ in range(max_tokens)]).int().to(device)
+    weights = torch.softmax(torch.randn(max_tokens, 8, generator=generator), -1).to(device)
+
+    specs = (
+        ("decode", 1, "w4a16", "w4a16"),
+        ("prefill", 128, "w4a16", "w4a16"),
+        ("prefill", PREFILL_A16_MAX_TOKENS, "w4a16", "w4a16"),
+        ("prefill", 3072, "nvfp4", "dynamic"),
+    )
+    arena = ScratchArena(device)
+    with RecordedPreparationSession(device=device, checkpoint="inkling2-t19-a16-crossover",
+            workload_schema="inkling2-t19-a16-crossover", numerical_policy="default",
+            autotune_effort="off", compile_workers=1) as session:
+        session.register_scratch(arena)
+        ops = {}
+        for mode, tokens, expected_quant, expected_backend in specs:
+            act = expert_activation_mode(mode=mode, tokens=tokens)
+            op = PreparedRoutedExperts(
+                source[:tokens], experts, ids[:tokens], weights[:tokens], torch.empty_like(source[:tokens]),
+                session=session, name=f"inkling2-{mode}-{tokens}", workspace=arena, activation_mode=act,
+            ).functional(session=session)
+            assert op.plan.query.quant_mode == expected_quant
+            ops[(mode, tokens)] = (op, expected_backend)
+        session.tune()
+        arena.release_preparation()
+
+        outputs = {}
+        for (mode, tokens), (op, expected_backend) in ops.items():
+            assert op.plan.selection.config.backend == expected_backend
+            x, row_ids, row_weights = source[:tokens], ids[:tokens], weights[:tokens]
+            compiled = compile_forward(lambda op=op, x=x, r=row_ids, w=row_weights: op(x, r, w))
+            eager_out = op(x, row_ids, row_weights)
+            compiled_out = compiled()
+            if mode == "decode" or tokens <= 128:
+                assert torch.equal(compiled_out, eager_out)
+            elif tokens <= PREFILL_A16_MAX_TOKENS:
+                rel = float(torch.linalg.vector_norm(compiled_out.float() - eager_out.float())
+                            / torch.linalg.vector_norm(eager_out.float()))
+                assert rel < 1e-4, (tokens, rel)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                graph_out = compiled()
+            before = torch.cuda.memory_stats()["allocation.all.allocated"]
+            graph_out.fill_(float("nan"))
+            graph.replay()
+            torch.cuda.synchronize()
+            assert torch.cuda.memory_stats()["allocation.all.allocated"] == before
+            assert torch.isfinite(graph_out).all()
+            first = graph_out.clone()
+            if mode == "decode" or tokens <= PREFILL_A16_MAX_TOKENS:
+                graph_out.fill_(float("nan"))
+                graph.replay()
+                torch.cuda.synchronize()
+                if tokens <= 128:
+                    assert torch.equal(graph_out, first)
+                else:
+                    rep_rel = float(torch.linalg.vector_norm(graph_out.float() - first.float())
+                                    / torch.linalg.vector_norm(first.float()))
+                    assert rep_rel < 1e-4, (tokens, rep_rel)
+            outputs[(mode, tokens)] = first
+
+        # Prefill W4A16 (128 and 2048) matches decode W4A16 (1) on row 0.
+        dec_row = outputs[("decode", 1)][0]
+        for tokens in (128, PREFILL_A16_MAX_TOKENS):
+            pre_row = outputs[("prefill", tokens)][0]
+            rel = float(torch.linalg.vector_norm(pre_row.float() - dec_row.float())
+                        / torch.linalg.vector_norm(dec_row.float()))
+            cos = float(torch.nn.functional.cosine_similarity(pre_row.float(), dec_row.float(), dim=0))
+            assert rel < 0.01, (tokens, rel)
+            assert cos > 0.9999, (tokens, cos)
+        # Prefill 128 and 2048 both run packed W4A16 and agree on shared row 0.
+        row_rel = float(torch.linalg.vector_norm(
+            outputs[("prefill", 128)][0].float() - outputs[("prefill", PREFILL_A16_MAX_TOKENS)][0].float()
+        ) / torch.linalg.vector_norm(outputs[("prefill", 128)][0].float()))
+        assert row_rel < 1e-4, row_rel
