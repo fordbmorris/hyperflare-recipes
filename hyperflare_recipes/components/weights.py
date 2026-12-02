@@ -1270,7 +1270,7 @@ class DirectWeightLoader:
             w13_global_scales=g13, w2_global_scales=g2), scale_scratch=scale_scratch, allocate=persistent_empty)
 
     def load_mxfp8_experts(self, prefixes, *, hidden_size, intermediate_size,
-                           intermediate_range=None, swiglu_limit=None):
+                           intermediate_range=None, swiglu_limit=None, activation="silu"):
         """Prepare E4M3 experts with their checkpoint E8M0 block scales."""
         import torch
         from b12x.moe import fused_moe as moe
@@ -1286,7 +1286,7 @@ class DirectWeightLoader:
         # b12x swizzles the scale grids copied here, so these experts stay unprovenanced rather than
         # claim a byte mapping that the retained owners do not have.
         plan = moe.plan_weights(source=moe.PackedSource(format="mxfp8_e8m0_k32", w13_layout="w13"),
-            activation=moe.ActivationSpec(mode="a8", nonlinearity="silu", io_dtype=torch.bfloat16,
+            activation=moe.ActivationSpec(mode="a8", nonlinearity=activation, io_dtype=torch.bfloat16,
                                           swiglu_limit=swiglu_limit),
             geometry=moe.MoEGeometry(num_experts=count, hidden_size=hidden_size, intermediate_size=local))
         w13 = persistent_empty((count, 2 * local, hidden_size), dtype=torch.float8_e4m3fn, device=self.device)
