@@ -69,9 +69,7 @@ PREFILL_A16_MAX_TOKENS = 2048
 
 
 def allocate_expert_scale_scratch(device, *, expert_count=384, shard):
-    """Allocate shared E4M3 scale-expansion buffers for serial online-CSF routed layers."""
-    from ignition.preparation.persistent import persistent_empty
-
+    """Allocate transient E4M3 scale-expansion buffers for online-CSF preparation."""
     if type(expert_count) is not int or not 1 <= expert_count <= 384:
         raise ValueError("expert_count must be an integer in [1, 384]")
     device = torch.device(device)
@@ -80,11 +78,11 @@ def allocate_expert_scale_scratch(device, *, expert_count=384, shard):
     first, last = shard.partition(2304, alignment=64)
     local = last - first
     return (
-        persistent_empty(
+        torch.empty(
             (expert_count, (2 * local + 127) // 128 * 128, (4608 // 16 + 3) // 4 * 4),
             dtype=torch.float8_e4m3fn, device=device,
         ),
-        persistent_empty(
+        torch.empty(
             (expert_count, (4608 + 127) // 128 * 128, (local // 16 + 3) // 4 * 4),
             dtype=torch.float8_e4m3fn, device=device,
         ),
