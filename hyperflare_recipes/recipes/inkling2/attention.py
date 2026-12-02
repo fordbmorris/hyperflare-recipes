@@ -479,30 +479,56 @@ class PreparedAttention(torch.nn.Module):
             **({"relative_bias_factors": None, "relative_bias_projection": None} if mode == "prefill"
                else {"relative_bias": None}))
 
-    def project(self, streams, metadata):
+    @property
+    def supports_staged_streams(self) -> bool:
+        return len(self.projections) > 1 and self.mode == "prefill"
+
+    def project(self, streams, metadata, *, wait_rest_streams=None):
         """Fused projections, convolved and clipped K/V and queries, sinks and gates of `streams`."""
         t, m = self.text, metadata
         inputs = streams if len(streams) == len(self.projections) else streams * len(self.projections)
-        parts = self.columns.split([projection(source) for projection, source in zip(self.projections, inputs,
-                                                                                    strict=True)])
         tokens = m.positions.shape[0]
         heads, kv_heads, dim = self.heads, self.kv_heads, self.dim
+        tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
+        precomputed_bias = None
+        if wait_rest_streams is not None and len(self.projections) > 1:
+            proj0 = self.projections[0](inputs[0])
+            parts = {}
+            offset = 0
+            for col_name, width in self.columns.streams[0]:
+                parts[col_name] = proj0[:, offset:offset + width]
+                offset += width
+            query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
+                            tau=tau)
+            relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
+                               scale=self.weights.relative_clip_scale, tau=tau)
+            if self.use_relative_prefill:
+                precomputed_bias = self._relative_bias(relative)
+            wait_rest_streams(query if precomputed_bias is None else precomputed_bias)
+            rest_outputs = [projection(source) for projection, source in zip(self.projections[1:], inputs[1:], strict=True)]
+            for stream_cols, output in zip(self.columns.streams[1:], rest_outputs, strict=True):
+                offset = 0
+                for col_name, width in stream_cols:
+                    parts[col_name] = output[:, offset:offset + width]
+                    offset += width
+        else:
+            parts = self.columns.split([projection(source) for projection, source in zip(self.projections, inputs,
+                                                                                        strict=True)])
+            query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
+                            tau=tau)
+            relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
+                               scale=self.weights.relative_clip_scale, tau=tau)
         key_raw, value_raw = parts["key"], parts["value"]
         dynamic_shape = (tokens, kv_heads, t.convolution_width)
         key, key_previous = self.key_convolution(key_raw, m,
             dynamic=None if self.local else parts["key_lags"].reshape(dynamic_shape))
         value, value_previous = self.value_convolution(value_raw, m,
             dynamic=None if self.local else parts["value_lags"].reshape(dynamic_shape))
-        tau = None if self.local else log_scaling(m.positions, t.log_scaling_floor, t.log_scaling_alpha)
         if self.mode != "verify":
             self.key_convolution.commit(key_previous, key_raw, m)
             self.value_convolution.commit(value_previous, value_raw, m)
-        query = l2_clip(parts["query"].reshape(tokens, heads, dim), t.qk_clip, scale=self.weights.query_clip_scale,
-                        tau=tau)
         key = l2_clip(key.reshape(tokens, kv_heads, dim), t.qk_clip)
         value = self.value_norm(value.view(-1, dim)).view(tokens, kv_heads, dim)
-        relative = l2_clip(parts["relative"].reshape(tokens, heads, RELATIVE_RANK), t.relative_clip,
-                           scale=self.weights.relative_clip_scale, tau=tau)
         sink = (
             parts["sink"].contiguous()
             if (self.use_relative_decode or self.use_relative_prefill)
@@ -510,12 +536,12 @@ class PreparedAttention(torch.nn.Module):
         )
         return dict(query=query, key=key, value=value, relative=relative, sink=sink,
                     gate=parts["gate"].reshape(tokens, heads, dim), key_raw=key_raw, value_raw=value_raw,
-                    key_previous=key_previous, value_previous=value_previous)
+                    key_previous=key_previous, value_previous=value_previous, relative_bias=precomputed_bias)
 
-    def attend(self, streams, metadata):
+    def attend(self, streams, metadata, *, wait_rest_streams=None):
         """The gated attention `[tokens, heads * dim]` and its partial output projection."""
         m = metadata
-        values = self.project(streams, m)
+        values = self.project(streams, m, wait_rest_streams=wait_rest_streams)
         if self.mode == "prefill":
             attended = self._prefill(values, m)
         elif self.mode == "verify":
@@ -565,7 +591,7 @@ class PreparedAttention(torch.nn.Module):
     def _prefill(self, v, m):
         key, value = v["key"], v["value"]
         if self.use_relative_prefill:
-            bias = self._relative_bias(v["relative"])
+            bias = v["relative_bias"] if v.get("relative_bias") is not None else self._relative_bias(v["relative"])
             self.writer(key, value, _page_slots(m))
             lengths = torch.where(m.lengths > 0, m.starts + m.lengths, 0).int()
             return self.attention(

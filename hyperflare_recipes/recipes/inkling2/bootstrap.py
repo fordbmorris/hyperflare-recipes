@@ -485,7 +485,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             # global KV cache and local KV rings stay complete at every prefix checkpoint cut.
                             context_factory = (
                                 (partial(speculation.forwards.context, row_shards=decoder.row_shards,
-                                         row_reduce=decoder.row_reduce)
+                                         row_reduce=decoder.row_reduce,
+                                         pipelined_row_shards=getattr(decoder, "pipelined_row_shards", False))
                                  if getattr(decoder, "row_shards", None) is not None
                                  else speculation.forwards.context)
                                 if enabled else None

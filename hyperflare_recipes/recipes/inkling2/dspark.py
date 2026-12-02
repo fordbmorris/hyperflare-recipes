@@ -14,7 +14,7 @@ from functools import partial
 
 import torch
 
-from hyperflare_recipes.components.collectives import PreparedAllReduce
+from hyperflare_recipes.components.collectives import PreparedAllReduce, StreamEventSlot, order_barrier, stream_event_wait
 from ignition.preparation.examples import declaration_tensor
 from hyperflare_recipes.components.embedding import PreparedEmbedding
 from hyperflare_recipes.components.linear import UnquantizedProjection, prepare_projection
@@ -28,6 +28,7 @@ from ignition.preparation.persistent import persistent_copy, persistent_zeros
 
 from .dspark_state import (block_inputs, context_slots, mix_features, rotary_table, rotate, stage, tail_plan,
                            window_plan)
+from .prefill_pipeline import AuxContextBridge, _aux_gather_context, pipelined_row_lookup
 
 
 def inverse_frequencies(draft, device):
@@ -43,19 +44,22 @@ class PreparedContext:
     """Overwrite accepted proposal positions with context projected from target taps."""
 
     def __init__(self, weights, auxiliary, metadata, pool, *, session, name, workspace=None, examples=None,
-                 row_shards=None, row_reduce=None, **kwargs):
+                 row_shards=None, row_reduce=None, pipelined_row_shards=False, **kwargs):
         d, draft = weights.config.draft, weights.draft
         self.pool, self.alpha, self.window = pool, draft.alpha, d.window
         self.eps = d.text["rms_norm_eps"]
         self.recurrent_norm = draft.recurrent.context_norm
         self.row_shards, self.row_reduce = row_shards, row_reduce
+        self.pipelined_row_shards = bool(pipelined_row_shards) and row_shards is not None
         self.inverse = inverse_frequencies(d, auxiliary.device)
         tokens = metadata.positions.numel() if row_shards is not None else auxiliary.shape[0]
         if row_shards is not None:
-            if (auxiliary.shape[0] != row_shards.shards.rows or row_shards.shards.tokens != tokens
-                    or row_reduce is None):
+            expected_aux = (2 * row_shards.shards.rows) if self.pipelined_row_shards else row_shards.shards.rows
+            expected_tokens = (2 * row_shards.shards.tokens) if self.pipelined_row_shards else row_shards.shards.tokens
+            if (auxiliary.shape[0] != expected_aux or expected_tokens != tokens or row_reduce is None):
                 raise ValueError("sharded DSpark context requires matching row shards and a row reducer")
         hidden = weights.config.text["hidden_size"]
+        self.tokens, self.hidden = tokens, hidden
         kv_heads = d.kv_heads // weights.shard.world_size
         self.key_shape = (tokens, kv_heads, d.head_dim)
         device = auxiliary.device
@@ -75,6 +79,17 @@ class PreparedContext:
             writer = PreparedPagedKVWriter(key, key, *caches, slots,
                 session=session, name=f"{name}.{index}.write").functional()
             self.stages.append((projection, key_norm, layer.context_norm, writer, local))
+        self._aux_bridge = None
+        self._channel_token = None
+        self.stream_handle = 0
+        self._ev_handoff = None
+        self._ev_done = ()
+        if row_shards is not None and getattr(workspace, "overlap", False):
+            self._aux_bridge = AuxContextBridge(rows=row_shards, pipelined=self.pipelined_row_shards)
+            self._channel_token = persistent_zeros((1,), torch.int8, device)
+            self.stream_handle = workspace.auxiliary_stream.cuda_stream
+            self._ev_handoff = StreamEventSlot()
+            self._ev_done = tuple(StreamEventSlot() for _ in self.stages)
 
     def functional(self):
         return self
@@ -84,19 +99,59 @@ class PreparedContext:
         full_slots = context_slots(m, counts)
         local_slots = context_slots(m, counts, window=self.window)
         table = rotary_table(m.positions, self.inverse)
-        for index, (projection, key_norm, context_norm, writer, local) in enumerate(self.stages):
-            context = mix_features(auxiliary, self.alpha[index], context_norm, self.eps)
-            if self.row_shards is not None:
-                context = self.row_shards.gather(context)
-            key, value = projection(context).chunk(2, -1)
-            key = key_norm(key.contiguous().view(-1, self.key_shape[-1])).view(self.key_shape)
-            writer(rotate(key, table), value.contiguous().view(self.key_shape),
-                local_slots if local else full_slots)
+        if self._aux_bridge is not None:
+            channel_token = self._channel_token
+
+            def _start_gather(stage_idx, mixed):
+                gathered = torch.empty((self.tokens, self.hidden), dtype=mixed.dtype, device=mixed.device)
+                _aux_gather_context(
+                    mixed, gathered, channel_token, [mixed],
+                    self._aux_bridge.handle, self.stream_handle,
+                    self._ev_handoff.handle, self._ev_done[stage_idx].handle,
+                )
+                return mixed, gathered
+
+            next_mixed = mix_features(auxiliary, self.alpha[0], self.stages[0][2], self.eps)
+            pending = _start_gather(0, next_mixed)
+            for index, (projection, key_norm, _context_norm, writer, local) in enumerate(self.stages):
+                src_i, context = pending
+                wait_outputs = [context, channel_token] if index + 1 == len(self.stages) else [context]
+                stream_event_wait(wait_outputs, [src_i], self._ev_done[index].handle)
+                if index + 1 < len(self.stages):
+                    nxt_src = mix_features(auxiliary, self.alpha[index + 1], self.stages[index + 1][2], self.eps)
+                    pending = _start_gather(index + 1, nxt_src)
+                    order_barrier(context, [channel_token])
+                key, value = projection(context).chunk(2, -1)
+                key = key_norm(key.contiguous().view(-1, self.key_shape[-1])).view(self.key_shape)
+                writer(rotate(key, table), value.contiguous().view(self.key_shape),
+                    local_slots if local else full_slots)
+        else:
+            for index, (projection, key_norm, context_norm, writer, local) in enumerate(self.stages):
+                context = mix_features(auxiliary, self.alpha[index], context_norm, self.eps)
+                if self.row_shards is not None:
+                    if self.pipelined_row_shards:
+                        half_shard = self.row_shards.shards.rows
+                        context = torch.cat((
+                            self.row_shards.gather(context[:half_shard]),
+                            self.row_shards.gather(context[half_shard:]),
+                        ), dim=0)
+                    else:
+                        context = self.row_shards.gather(context)
+                key, value = projection(context).chunk(2, -1)
+                key = key_norm(key.contiguous().view(-1, self.key_shape[-1])).view(self.key_shape)
+                writer(rotate(key, table), value.contiguous().view(self.key_shape),
+                    local_slots if local else full_slots)
         if self.row_shards is not None:
             indices = (m.query_start_loc[:-1].long() + counts.long() - 1).clamp(0, m.positions.numel() - 1)
-            local_idx = indices - self.row_shards.shards.offset
-            owned = (local_idx >= 0) & (local_idx < self.row_shards.shards.rows)
-            picked = auxiliary.index_select(0, local_idx.clamp(0, self.row_shards.shards.rows - 1))
+            if self.pipelined_row_shards:
+                owned, local_row = pipelined_row_lookup(
+                    indices, self.row_shards.shards.tokens, self.row_shards.shards
+                )
+                picked = auxiliary.index_select(0, local_row)
+            else:
+                local_idx = indices - self.row_shards.shards.offset
+                owned = (local_idx >= 0) & (local_idx < self.row_shards.shards.rows)
+                picked = auxiliary.index_select(0, local_idx.clamp(0, self.row_shards.shards.rows - 1))
             local_ctx = mix_features(picked, self.alpha[-1], self.recurrent_norm, self.eps)
             context = self.row_reduce(torch.where(owned[:, None], local_ctx, 0)).to(torch.bfloat16)
         else:
