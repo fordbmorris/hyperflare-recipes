@@ -522,7 +522,17 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                        ctx_factory = (prefill_context_factory if mode == "prefill" else speculation.forwards.context) if enabled else None
+                        if enabled:
+                            if mode == "prefill" and getattr(decoder, "sharded_taps", False):
+                                ctx_factory = partial(prefill_context_factory, row_shards=decoder.rows,
+                                                      row_reduce=decoder.row_reduce,
+                                                      row_reduce_dtype=decoder.reduction_dtype)
+                            elif mode == "prefill":
+                                ctx_factory = prefill_context_factory
+                            else:
+                                ctx_factory = speculation.forwards.context
+                        else:
+                            ctx_factory = None
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)

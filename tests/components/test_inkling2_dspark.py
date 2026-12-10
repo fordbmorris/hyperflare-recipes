@@ -179,3 +179,22 @@ def test_mtp_mxfp8_metadata_requires_activation_quantization_and_complete_covera
         mtp_quantization(changed, names)
     with pytest.raises(ValueError, match="cover exactly"):
         mtp_quantization(config, names + ["undeclared.weight"])
+
+
+def test_sharded_prepared_context_validates_shards_and_reducer():
+    draft_cfg = SimpleNamespace(
+        window=16, theta=1e6, text={"rms_norm_eps": 1e-6}, kv_heads=4, head_dim=64, local_layers=(),
+    )
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=draft_cfg, text={"hidden_size": 128}),
+        draft=SimpleNamespace(alpha=torch.zeros(2, 1), recurrent=SimpleNamespace(context_norm=torch.ones(128)), layers=[]),
+        shard=TensorParallelShard(0, 4),
+    )
+    m = SimpleNamespace(positions=torch.arange(64))
+    bad_rows = SimpleNamespace(shards=SimpleNamespace(rows=16, tokens=64))
+    with pytest.raises(ValueError, match="sharded DSpark context"):
+        PreparedContext(weights, torch.empty(16, 1, 128, dtype=torch.bfloat16), m, None,
+                        session=None, name="ctx", row_shards=bad_rows, row_reduce=None)
+    with pytest.raises(ValueError, match="sharded DSpark context"):
+        PreparedContext(weights, torch.empty(32, 1, 128, dtype=torch.bfloat16), m, None,
+                        session=None, name="ctx", row_shards=bad_rows, row_reduce=lambda x: x)
