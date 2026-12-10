@@ -387,13 +387,19 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                                     expert_scale_compression=config.expert_scale_compression)
         model = weights.config
         weights_bytes = torch.cuda.memory_allocated(device)
+    page_cache_paths = ()
     if torch.cuda.get_device_properties(device).is_integrated:
         from ignition.preparation.host_memory import release_page_cache
+        from .config import DRAFT_FILE
 
         # Unified memory counts cached checkpoint pages against the GPU; drop them after loading.
-        release_page_cache(manifest.shard_paths)
+        page_cache_paths = (*manifest.shard_paths, *(
+            (snapshot / DRAFT_FILE,) if config.drafting and (snapshot / DRAFT_FILE).is_file() else ()
+        ))
+        release_page_cache(page_cache_paths)
     del manifest
     release_unused()
+    torch.cuda.empty_cache()
     geometry = RankGeometry.of(text, world)
     draft = model.draft if config.drafting else None
     layout = continuation_layout(text, geometry, draft, shard=shard, kv_cache_dtype=config.kv_cache_dtype)
@@ -406,6 +412,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     state_rows = slots + snapshots
     pages = -(-config.prefill_chunk_size // PAGE_TOKENS) + 2 * slots
     total_memory = minimum_across_ranks(torch.cuda.mem_get_info(device)[1], group)
+    if page_cache_paths:
+        # Rank zero serves checkpoint ranges to peers while waiting at the barrier above; drop again.
+        release_page_cache(page_cache_paths)
     vocabulary = text.valid_vocabulary
     with phase(progress, "Allocate model state"):
         pool = ContinuationPool.allocate(text, geometry, state_rows + 1, pages, device, storage=core_storage,
@@ -482,6 +491,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                        vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill)
     speculation = None
     prefill_context_factory = None
+    decode_context_factory = None
+    round_forwards = None
     if config.drafting:
         if config.speculative_method == "dflash2":
             from .dflash import SpeculativePreparation as DFlashSpeculativePreparation
@@ -491,13 +502,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 session=session, workspace=arena, collectives=collectives,
                 verification_width=max(config.speculative_widths))
             prefill_context_factory = partial(speculation.forwards.context, compact_prefill=True)
+            decode_context_factory = speculation.forwards.context
         else:
             from .dspark import SpeculativePreparation
             speculation = SpeculativePreparation(weights, pool, requests, inputs, decode_storage, decoder=decoder_type,
                 completion=completion, frame=frame, sequence=sequence, session=session, workspace=arena,
                 collectives=collectives, draft_tokens=config.draft_tokens, sampling_runtime=sampling_runtime,
                 logprob_runtime=logprob_runtime)
-            prefill_context_factory = speculation.forwards.context
+            prefill_context_factory = partial(speculation.forwards.context, examples=examples)
+            decode_context_factory = prefill_context_factory
+            round_forwards = replace(speculation.forwards, context=prefill_context_factory)
     with phase(progress, "Construct graph catalog"):
         def add(name, forward, kind, rows, tokens, fields, enabled=None, packed=0):
             forwards[name] = forward
@@ -522,7 +536,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                             mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
-                        ctx_factory = (prefill_context_factory if mode == "prefill" else speculation.forwards.context) if enabled else None
+                        ctx_factory = (prefill_context_factory if mode == "prefill" else decode_context_factory) if enabled else None
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)
@@ -585,7 +599,10 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 if config.speculative_method == "dflash2":
                     forward = speculation.round(batch, width, name, target_token_capacity=packed)
                 else:
-                    forward = PreparedParallelDraftRound(speculation, batch, width, name, target_token_capacity=packed)
+                    forward = PreparedParallelDraftRound(
+                        speculation, batch, width, name,
+                        target_token_capacity=packed, forwards=round_forwards,
+                    )
                     forward.prepare()
                 add(name, forward, "speculative", batch, width, forward_inputs, True, packed)
         row_inputs = ("request_state_rows", "row_slot_ids", "row_generations", "live_rows")
@@ -604,26 +621,31 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         admission_buffers=admission, draft_state=enabled)
                     fields = row_inputs if mode == "snapshot" else ("request_state_rows", *admission.__dataclass_fields__)
                     add(name, forward, mode, capacity, 1, (*fields, "page_tables", *commands.buffers()), enabled)
-        for capacity in reversed(patches):
+        if patches:
             from transformers.models.inkling2.configuration_inkling2 import Inkling2VisionConfig
             from transformers.models.inkling2.modeling_inkling2 import Inkling2VisionModel
             from .vision import PreparedVision, VisionMetadata, VisionScratch
             from .vision_state import PreparedVisionGeneration
             raw = json.loads((snapshot / "config.json").read_text())
-            with torch.device("meta"):
-                module = Inkling2VisionModel(Inkling2VisionConfig.from_dict(
-                    raw["vision_config"], **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
-            name = f"vision{capacity}"
-            encoder = PreparedVision(module, VisionScratch.allocate(capacity, device, hidden=model.text.hidden),
-                VisionMetadata.allocate(capacity, 1, device), weights.vision,
-                session=session, name=name, projection_workspace=arena, attention_workspace=arena)
-            encoder.functional(session=session)
-            forward = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
-            add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
+            vision_scratch = VisionScratch.allocate(max(patches), device, hidden=model.text.hidden)
+            for capacity in reversed(patches):
+                with torch.device("meta"):
+                    module = Inkling2VisionModel(Inkling2VisionConfig.from_dict(
+                        raw["vision_config"], **(dict(text_hidden_size=model.text.hidden) if model.text.loop is not None else {})))
+                name = f"vision{capacity}"
+                encoder = PreparedVision(module, vision_scratch.rows(capacity),
+                    VisionMetadata.allocate(capacity, 1, device), weights.vision,
+                    session=session, name=name, projection_workspace=arena, attention_workspace=arena)
+                encoder.functional(session=session)
+                forward = PreparedVisionGeneration(encoder, vision_inputs, vision_state, completion, frame, sequence)
+                add(name, forward, "vision", 1, capacity, (*vision_inputs.buffers(), "vision_feature_slot"))
+            vision_scratch = None
     if speculation is not None:
         speculation.release_examples()
     examples.clear()
     prefill_storage = decode_storage = None
+    release_unused()
+    torch.cuda.empty_cache()
     # b12x/attention/paged retains metadata/resource tensors during session.tune() until FlashInfer routes them to retained storage.
     with phase(progress, "Prepare and tune kernels") as stage, core_storage.transient(allow_pinned=True):
         tuning = session.tune(show_progress=progress is not None and rank == 0, console=stage.console)

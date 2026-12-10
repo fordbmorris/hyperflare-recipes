@@ -179,3 +179,76 @@ def test_mtp_mxfp8_metadata_requires_activation_quantization_and_complete_covera
         mtp_quantization(changed, names)
     with pytest.raises(ValueError, match="cover exactly"):
         mtp_quantization(config, names + ["undeclared.weight"])
+
+
+def test_prepared_context_reuses_declaration_tensor_examples(monkeypatch):
+    from hyperflare_recipes.recipes.inkling2 import dspark
+
+    recorded = []
+
+    class _StubProjection:
+        def __init__(self, source, weight, output, **kwargs):
+            recorded.append((source, output))
+
+        def functional(self, **kwargs):
+            return self
+
+    class _StubRMSNorm:
+        def __init__(self, source, weight, output, **kwargs):
+            recorded.append((source, output))
+
+        def functional(self, **kwargs):
+            return self
+
+    class _StubKVWrite:
+        def __init__(self, key, value, *args, **kwargs):
+            recorded.append((key, value))
+
+        def functional(self, **kwargs):
+            return self
+
+    monkeypatch.setattr(dspark, "UnquantizedProjection", _StubProjection)
+    monkeypatch.setattr(dspark, "PreparedRMSNorm", _StubRMSNorm)
+    monkeypatch.setattr(dspark, "PreparedPagedKVWriter", _StubKVWrite)
+
+    draft_cfg = SimpleNamespace(
+        window=16,
+        theta=1e6,
+        text={"rms_norm_eps": 1e-6, "rope_theta": 1e6},
+        kv_heads=4,
+        head_dim=64,
+        local_layers=(),
+    )
+    weights = SimpleNamespace(
+        config=SimpleNamespace(draft=draft_cfg, text={"hidden_size": 128}),
+        draft=SimpleNamespace(
+            alpha=torch.zeros(2, 1),
+            recurrent=SimpleNamespace(context_norm=torch.ones(128)),
+            layers=[SimpleNamespace(
+                context_kv=torch.zeros(128, 128),
+                context_key_norm=torch.ones(64),
+                context_norm=torch.ones(128),
+            )],
+        ),
+        shard=TensorParallelShard(0, 4),
+    )
+    pool = SimpleNamespace(
+        key=lambda index, *, draft=False: torch.zeros(1),
+        value=lambda index, *, draft=False: torch.zeros(1),
+    )
+    examples = {}
+    PreparedContext(weights, torch.empty(16, 1, 128, dtype=torch.bfloat16), None, pool,
+                    session=None, name="ctx16", examples=examples)
+    PreparedContext(weights, torch.empty(8, 1, 128, dtype=torch.bfloat16), None, pool,
+                    session=None, name="ctx8", examples=examples)
+
+    # First PreparedContext allocates source/kv/key under the shared examples table;
+    # the smaller PreparedContext slices the exact same underlying storages.
+    source16, kv16 = recorded[0]
+    key16, _ = recorded[2]
+    source8, kv8 = recorded[3]
+    key8, _ = recorded[5]
+    assert source8.untyped_storage().data_ptr() == source16.untyped_storage().data_ptr()
+    assert kv8.untyped_storage().data_ptr() == kv16.untyped_storage().data_ptr()
+    assert key8.untyped_storage().data_ptr() == key16.untyped_storage().data_ptr()
+    assert len({t.untyped_storage().data_ptr() for t in examples.values()}) == 3
