@@ -401,8 +401,8 @@ class ModelConfig:
         if mini:
             if not quantization.get("model", {}).get("parameter_groups"):
                 raise ValueError("Inkling 2 Mini requires hf_quant_config.json parameter_groups")
-        elif quantization.get("quant_algo") != "NVFP4":
-            raise ValueError("Inkling 2 preparation requires the checkpoint's NVFP4 weights")
+        elif quantization.get("quant_algo") not in ("NVFP4", "MXFP8"):
+            raise ValueError("Inkling 2 preparation requires NVFP4 or MXFP8 expert weights")
         return cls(text, VisionConfig.from_dict(vision_config),
                    DraftConfig.from_dict(config.get("mtp_config"), text), quantization)
 
