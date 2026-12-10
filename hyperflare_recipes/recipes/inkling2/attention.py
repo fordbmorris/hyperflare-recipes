@@ -34,6 +34,35 @@ from .pool import KV_DTYPE, PAGE_TOKENS
 from ignition.preparation.rebuild_manifest import weight_container
 
 RELATIVE_RANK = 16
+_QUANTIZED_PREFILL_MIN_TOKENS = 2048
+_QUANTIZED_PREFILL_MIN_OUT_FEATURES = 1536
+
+
+def _is_sm121(device) -> bool:
+    device = torch.device(device)
+    if device.type != "cuda":
+        return False
+    return tuple(torch.cuda.get_device_capability(device)) == (12, 1)
+
+
+def attention_projection_activation_mode(*, mode: str, tokens: int, out_features: int, device=None) -> str:
+    """Select native MXFP8 W8A8 for wide prefill projections on SM121 and A16 otherwise.
+
+    Wide prefill attention projections (`N >= 1536`, `M >= 2048`, i.e., fused QKV/gate and output
+    projections) execute faster on SM121 via native MXFP8 W8A8 than A16 weight dequant + BF16
+    cuBLASLt, whereas narrow global K/V+lags projections (`N = 264`) stay faster in A16 and
+    decode/verify/short-prefill (`M < 2048`) retain BF16 activations. Non-SM121 devices keep
+    the existing A16 policy unchanged.
+    """
+    if device is not None and not _is_sm121(device):
+        return "a16"
+    if (
+        mode == "prefill"
+        and tokens >= _QUANTIZED_PREFILL_MIN_TOKENS
+        and out_features >= _QUANTIZED_PREFILL_MIN_OUT_FEATURES
+    ):
+        return "quantized"
+    return "a16"
 
 
 @dataclass(frozen=True)
@@ -353,7 +382,11 @@ class PreparedAttention(torch.nn.Module):
             prepare_projection(
                 source, weight, example(f"inkling.attention.projection{index}", (tokens, width)),
                 session=session, name=f"{name}.projection{index}", workspace=workspace,
-                activation_mode="a16" if not isinstance(weight, torch.Tensor) else "auto",
+                activation_mode=(
+                    attention_projection_activation_mode(mode=mode, tokens=tokens, out_features=width, device=device)
+                    if not isinstance(weight, torch.Tensor)
+                    else "auto"
+                ),
             ).functional(session=session)
             for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True))
         )
@@ -363,7 +396,11 @@ class PreparedAttention(torch.nn.Module):
             attended, weights.output,
             example("inkling.attention.partial", (tokens, text.hidden), partial_dtype),
             session=session, name=f"{name}.output", workspace=workspace,
-            activation_mode="a16" if not isinstance(weights.output, torch.Tensor) else "auto",
+            activation_mode=(
+                attention_projection_activation_mode(mode=mode, tokens=tokens, out_features=text.hidden, device=device)
+                if not isinstance(weights.output, torch.Tensor)
+                else "auto"
+            ),
         ).functional(session=session)
         query = example("inkling.attention.query", (tokens, self.heads, self.dim))
         output = example("inkling.attention.output", (tokens, self.heads, self.dim))
