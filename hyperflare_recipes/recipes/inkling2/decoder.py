@@ -13,7 +13,12 @@ from types import SimpleNamespace
 import torch
 
 from hyperflare_recipes.components.causal_convolution import PreparedCausalConvolution, batched_commit_inplace
-from hyperflare_recipes.components.collectives import PreparedAllGather, PreparedChunkedAllReduce, _roce
+from hyperflare_recipes.components.collectives import (
+    PreparedAllGather,
+    PreparedAllReduce,
+    PreparedChunkedAllReduce,
+    _roce,
+)
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
 from hyperflare_recipes.components.moe import PreparedRouter, PreparedRoutedExperts, RouterScratch
@@ -303,6 +308,14 @@ class PreparedDecoder:
                                        name=name + ".rows", **collectives)
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
         self.rows = rows
+        self.row_reduce = None
+        if rows is not None and (self.sample or weights.draft is not None):
+            row_in = example("row_reduce_in", (samples, text.hidden), self.reduction_dtype)
+            row_out = example("row_reduce_out", (samples, text.hidden), self.reduction_dtype)
+            self.row_reduce = PreparedAllReduce(
+                row_in, row_out, runtime=runtime, coordinator=coordinator,
+                session=session, name=name + ".row_reduce",
+            ).functional(session=session)
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
             rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens)
@@ -321,7 +334,8 @@ class PreparedDecoder:
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
-        self.auxiliary = (example("auxiliary", (tokens, len(weights.config.draft.taps), text.hidden))
+        aux_rows = rows.shards.rows if rows is not None else tokens
+        self.auxiliary = (example("auxiliary", (aux_rows, len(weights.config.draft.taps), text.hidden))
                           if weights.draft is not None else None)
         self.local_logits = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
         embedded = example("embedded", (tokens, text.hidden))
@@ -443,7 +457,7 @@ class PreparedDecoder:
         slabs = self._alloc_verify_slabs(hidden.device)
         for index, layer in enumerate(self.layers):
             if w.draft is not None and index in w.config.draft.taps:
-                taps.append(state.partial if self.rows is None else self.rows.gather(state.partial))
+                taps.append(state.partial)
             if slabs is not None:
                 state, _ = layer(state, m, verify_batch=slabs.for_layer(index, self._verify_batch.local_indices[index]))
             else:
@@ -455,17 +469,28 @@ class PreparedDecoder:
         if not self.need_output:
             return None, None, None, commit_records
         normalized = self.output_mix((*state.blocks, state.partial))[0]
-        if self.rows is not None:
-            normalized = self.rows.gather(normalized)
         if w.draft is not None:
             taps.append(normalized)
         auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
             return None, None, auxiliary, commit_records
         if self.compact_logits:
+            if self.rows is not None:
+                normalized = self.rows.gather(normalized)
             local = self.logits(normalized)
             return normalized, local, auxiliary, commit_records
-        sampled_hidden = normalized[m.sample_indices]
+        if self.rows is not None:
+            local_idx = m.sample_indices.long() - self.rows.shards.offset
+            owned = (local_idx >= 0) & (local_idx < self.rows.shards.rows)
+            picked = normalized.index_select(0, local_idx.clamp(0, self.rows.shards.rows - 1))
+            picked = torch.where(owned[:, None], picked, 0)
+            sampled_hidden = self.row_reduce(
+                picked if picked.dtype == self.reduction_dtype else picked.to(self.reduction_dtype)
+            )
+            if sampled_hidden.dtype != torch.bfloat16:
+                sampled_hidden = sampled_hidden.to(torch.bfloat16)
+        else:
+            sampled_hidden = normalized[m.sample_indices]
         local = self.logits(sampled_hidden)
         if self.vocabulary_parallel:
             logits = local

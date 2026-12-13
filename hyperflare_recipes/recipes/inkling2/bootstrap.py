@@ -546,6 +546,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         ctx_factory = (prefill_context_factory if mode == "prefill" else decode_context_factory) if enabled else None
+                        if ctx_factory is not None and decoder.rows is not None:
+                            ctx_factory = partial(ctx_factory, row_shards=decoder.rows, row_reduce=decoder.row_reduce)
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)
