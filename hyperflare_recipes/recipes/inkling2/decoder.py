@@ -298,7 +298,8 @@ class PreparedDecoder:
                                          session=session, name=name + ".logits", workspace=workspace, examples=examples)
             local = example("local_logits", (logit_tokens, head_cols), torch.float32)
             gathered = example("gathered_logits", (logit_tokens, head_cols * weights.world), torch.float32)
-            self.gather = (None if vocabulary_runtime is None else PreparedAllGather(local.view(torch.bfloat16),
+            self.gather = (None if (vocabulary_runtime is None or self.vocabulary_parallel)
+                else PreparedAllGather(local.view(torch.bfloat16),
                 gathered.view(torch.bfloat16), runtime=vocabulary_runtime, coordinator=coordinator, session=session,
                 name=name + ".logit_gather").functional(session=session))
             self.head = SimpleNamespace(gather=SimpleNamespace(runtime=vocabulary_runtime))

@@ -85,15 +85,29 @@ class Inkling2Parameters(RecipeParameters):
     )
     # Recipe capability constraint (never a CLI flag or manifest entry).
     row_shard_prefill_world_sizes: tuple[int, ...] = (4,)
+    vocabulary_parallel_sampling: bool = param(
+        False,
+        flag="--vocabulary-parallel-sampling",
+        group="advanced options",
+        scope=ParameterScope.DEPLOYMENT,
+        default_label="full-vocabulary sampling",
+        help="run vocabulary-sharded sampling and logprobs across TP ranks without gathering full logits",
+        status_label=lambda v: "vocabulary-parallel sampling" if v else None,
+    )
+    vocabulary_parallel_world_sizes: tuple[int, ...] = (4,)
 
     def __post_init__(self):
         if type(self.row_shard_prefill) is not bool:
             raise TypeError("row_shard_prefill must be a boolean")
+        if type(self.vocabulary_parallel_sampling) is not bool:
+            raise TypeError("vocabulary_parallel_sampling must be a boolean")
 
     def filter_world_sizes(self, world_sizes: tuple[int, ...], context: ParameterContext) -> tuple[int, ...]:
         sizes = super().filter_world_sizes(world_sizes, context)
         if self.row_shard_prefill:
             sizes = tuple(size for size in sizes if size in self.row_shard_prefill_world_sizes)
+        if self.vocabulary_parallel_sampling:
+            sizes = tuple(size for size in sizes if size in self.vocabulary_parallel_world_sizes)
         return sizes
 
     def validate(self, context: ParameterContext) -> None:
@@ -138,6 +152,15 @@ class Inkling2Parameters(RecipeParameters):
                 raise UsageError(f"--row-shard-prefill is not supported for {context.alias}")
             if any(gpu.capability == (10, 3) for gpu in context.gpus):
                 raise UsageError("--row-shard-prefill is not qualified on SM103; select SM120 or SM121 GPUs")
+        if self.vocabulary_parallel_sampling:
+            if not self.vocabulary_parallel_world_sizes:
+                raise UsageError(f"--vocabulary-parallel-sampling is not supported for {context.alias}")
+            if context.world_size is not None and context.world_size not in self.vocabulary_parallel_world_sizes:
+                supported = ", ".join(map(str, self.vocabulary_parallel_world_sizes))
+                raise UsageError(
+                    f"--vocabulary-parallel-sampling is not supported at TP{context.world_size} for {context.alias};"
+                    f" supported tensor-parallel sizes: {supported}"
+                )
 
 
 def prepare(snapshot, plan, *, compile_forwards, kernel_cache, progress, retain_graphs=False,
@@ -228,6 +251,7 @@ MINI_RECIPE = replace(RECIPE, name="inkling2_mini", served_model_name="inkling-2
     parameters=replace(RECIPE.parameters, max_concurrency_limit=32, prefill_chunk=8192,
         kv_cache_dtype=KvCacheDtypeParameters(nvfp4_global_page_bytes=((1, 2_097_152),)),
         row_shard_prefill_world_sizes=(),
+        vocabulary_parallel_world_sizes=(),
         speculation=SpeculationParameters(draft_tokens=7, max_draft_tokens=7, token_capacity=64,
                                           packed_verification=True, graph_budget=64,
                                           supported_methods=("dspark", "dflash2")),
