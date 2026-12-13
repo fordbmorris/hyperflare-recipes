@@ -5,6 +5,8 @@
 
 import torch
 
+PREFILL_A16_MAX_TOKENS = 2048
+
 
 def _expert_scale_vectors(sources, prefixes):
     vectors = ([], [], [], [])
@@ -35,7 +37,7 @@ def _expert_scale_vectors(sources, prefixes):
     return result
 
 
-def load_experts(loader, layer_index, *, shard, a16_max_tokens=64, scale_compression=None, scale_scratch=None):
+def load_experts(loader, layer_index, *, shard, a16_max_tokens=PREFILL_A16_MAX_TOKENS, scale_compression=None, scale_scratch=None):
     """Load one layer's routed experts in its checkpoint precision and layout."""
     if f"model.llm.layers.{layer_index}.mlp.experts.w13_weight" in loader._sources:
         from .mini_experts import load_experts as load_mini_experts

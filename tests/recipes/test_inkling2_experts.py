@@ -29,7 +29,7 @@ def test_expert_loading_declares_shared_a4_a16_owner_and_exact_tp_partition(rank
     assert options["intermediate_range"] == (rank * 576, (rank + 1) * 576)
     assert options["hidden_size"] == 4608 and options["intermediate_size"] == 2304
     assert options["activation_mode"] == "a4" and options["activation"] == "situ"
-    assert options["a16_max_tokens"] == 64
+    assert options["a16_max_tokens"] == 2048
     assert [vector.tolist() for vector in options["scale_vectors"]] == [[.25] * 384] * 2 + [[2.] * 384] * 2
 
 
