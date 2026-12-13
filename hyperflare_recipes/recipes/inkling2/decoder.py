@@ -17,7 +17,9 @@ from hyperflare_recipes.components.collectives import (
     PreparedAllGather,
     PreparedAllReduce,
     PreparedChunkedAllReduce,
+    StreamEventSlot,
     _roce,
+    order_barrier,
 )
 from hyperflare_recipes.components.linear import UnquantizedProjection
 from hyperflare_recipes.components.rms_norm import PreparedTorchRMSNorm
@@ -29,12 +31,20 @@ from hyperflare_recipes.components.row_shards import (
     row_sharding_fits,
 )
 from ignition.preparation.examples import declaration_tensor
-from ignition.preparation.persistent import persistent_copy
+from ignition.preparation.persistent import persistent_copy, persistent_zeros
 from ignition.preparation.tensor_metadata import record_numeric_tensor
 
 from .attention import LayerCache, PreparedAttention, VerifyBatchSlabs, batched_retain_kv_fp8
 from .experts import PREFILL_A16_MAX_TOKENS
 from .pool import KV_DTYPE
+from .prefill_pipeline import (
+    PipelinedLayerHelper,
+    PipelinedPrefillConfig,
+    default_pipelined_prefill,
+    pack_shard_metadata,
+    pipelined_row_lookup,
+    split_prefill_metadata,
+)
 from .residual import PreparedResidualMix
 from .vocabulary import PreparedLogits, embedding_rows, head_rows
 
@@ -99,19 +109,24 @@ class VerifyBatchPlan:
 
 
 class PreparedLayer(torch.nn.Module):
+    prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS
+
     def __init__(self, layer, weights, text, pool, metadata, reduction, reduction_dtype, *, mode, tokens,
                  session, workspace, name, examples=None, cache_layer=None, rows=None, route_gather=None,
-                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS):
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS,
+                 attention_tokens=None, expert_tokens=None, moe_reserve_sms=0):
         super().__init__()
         self.layer, self.weights, self.text, self.mode = layer, weights, text, mode
         self.reduction, self.reduction_dtype = reduction, reduction_dtype
         self.rows, self.route_gather = rows, route_gather
         self.prefill_a16_max_tokens = prefill_a16_max_tokens
+        attn_tokens = tokens if attention_tokens is None else int(attention_tokens)
+        moe_tokens = tokens if expert_tokens is None else int(expert_tokens)
         cache_layer = layer if cache_layer is None else cache_layer
         self.cache_layer = cache_layer
         attn_out_dtype = torch.bfloat16 if reduction is None else reduction_dtype
         self.attention = PreparedAttention(layer, weights.attention, text, LayerCache.of(pool, cache_layer), metadata,
-            mode=mode, tokens=tokens, session=session, workspace=workspace, name=name + ".attention", examples=examples,
+            mode=mode, tokens=attn_tokens, session=session, workspace=workspace, name=name + ".attention", examples=examples,
             output_dtype=attn_out_dtype,
             tuning_page_count=((int(pool.memory_capacity[0].item()) - 1) * pool.ring_row_pages + pool.geometry.ring // 128
                                if text.local(layer) else int(pool.memory_capacity[1].item())))
@@ -119,14 +134,15 @@ class PreparedLayer(torch.nn.Module):
         def example(role, shape, dtype=torch.bfloat16):
             return declaration_tensor(examples, "inkling.mlp." + role, shape, dtype, device)
         local_tokens = tokens if rows is None else rows.shards.rows
-        full_source = example("source", (tokens, text.hidden))
+        full_source = example("source", (moe_tokens, text.hidden))
+        attn_source = example("attn_source", (attn_tokens, text.hidden))
         local_source = full_source if rows is None else example("local_source", (local_tokens, text.hidden))
         local_routes = self._build_router(local_source, weights, text, metadata, tokens=local_tokens,
             session=session, name=name, example=example, examples=examples)
         full_routes = (local_routes if rows is None
-                       else RouterScratch.allocate(tokens, device, experts=text.experts, top_k=text.experts_per_token))
-        self.experts = self._build_experts(full_source, weights, full_routes, tokens=tokens, mode=mode,
-            session=session, workspace=workspace, name=name, example=example)
+                       else RouterScratch.allocate(moe_tokens, device, experts=text.experts, top_k=text.experts_per_token))
+        self.experts = self._build_experts(full_source, weights, full_routes, tokens=moe_tokens, mode=mode,
+            session=session, workspace=workspace, name=name, example=example, reserve_sms=moe_reserve_sms)
         self.attention_convolution = PreparedCausalConvolution(weights.attention_convolution,
             pool.history(cache_layer, "attention_convolution"))
         self.mlp_convolution = PreparedCausalConvolution(weights.mlp_convolution, pool.history(cache_layer, "mlp_convolution"))
@@ -134,8 +150,9 @@ class PreparedLayer(torch.nn.Module):
         self.input_mix = (None if weights.attention_query is None else PreparedResidualMix(local_source,
             weights.attention_query, weights.input_norms, sources=blocks + 1, eps=text.eps,
             session=session, name=name + ".attention_input", examples=examples))
-        self.input_norms = (() if self.input_mix is not None else tuple(PreparedTorchRMSNorm(local_source, norm,
-            example(f"input_norm{index}", local_source.shape), eps=text.eps, session=session, name=f"{name}.input_norm{index}").functional(session=session)
+        norm_source = attn_source if (attention_tokens is not None and attention_tokens != tokens) else local_source
+        self.input_norms = (() if self.input_mix is not None else tuple(PreparedTorchRMSNorm(norm_source, norm,
+            example(f"input_norm{index}", norm_source.shape), eps=text.eps, session=session, name=f"{name}.input_norm{index}").functional(session=session)
             for index, norm in enumerate(weights.input_norms)))
         self.mlp_mix = PreparedResidualMix(local_source, weights.mlp_query, (weights.mlp_norm,),
             sources=blocks + (2 if layer % text.residual_block == 0 else 1), eps=text.eps,
@@ -154,13 +171,14 @@ class PreparedLayer(torch.nn.Module):
             num_valid_tokens=metadata.live_counts[:1]).functional(session=session)
         return routes
 
-    def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example):
+    def _build_experts(self, source, weights, routes, *, tokens, mode, session, workspace, name, example,
+                       reserve_sms=0):
         activation_mode = expert_activation_mode(
             mode=mode, tokens=tokens, prefill_a16_max_tokens=self.prefill_a16_max_tokens,
         )
         return PreparedRoutedExperts(source, weights.experts, routes.ids, routes.weights,
             example("partial", source.shape), session=session, name=name + ".experts",
-            workspace=workspace, activation_mode=activation_mode).functional(session=session)
+            workspace=workspace, activation_mode=activation_mode, reserve_sms=reserve_sms).functional(session=session)
 
     def _reduce_hidden(self, partial):
         if self.reduction is None:
@@ -271,11 +289,14 @@ class PreparedLayer(torch.nn.Module):
 
 class PreparedDecoder:
     _verify_batch: VerifyBatchPlan | None = None
+    pipeline: PipelinedPrefillConfig | None = None
+    pipelined_row_shards: bool = False
 
     def __init__(self, weights, tables, scratch, metadata, pool, *, mode, session, name, workspace,
                  runtime, vocabulary_runtime, coordinator, examples=None, vision_state=None,
                  vocabulary_parallel=False, compact_logits=False, sample=True, row_shard_prefill=False,
-                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS, **kwargs):
+                 prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS,
+                 pipelined_prefill: PipelinedPrefillConfig | None | bool = True, **kwargs):
         del tables, kwargs
         if compact_logits and not vocabulary_parallel:
             raise ValueError("Inkling 2 compact_logits requires vocabulary_parallel=True")
@@ -287,6 +308,8 @@ class PreparedDecoder:
         self.sample = bool(sample)
         self.need_output = self.sample or weights.draft is not None
         text, tokens, samples = weights.config.text, scratch.tokens, scratch.logits.shape[0]
+        self.tokens = tokens
+        self.taps = frozenset(weights.config.draft.taps) if weights.draft is not None else frozenset()
         device = weights.embedding.device
         examples = {} if examples is None else examples
         def example(role, shape, dtype=torch.bfloat16):
@@ -298,16 +321,36 @@ class PreparedDecoder:
             example("reduced", partial.shape, self.reduction_dtype),
             runtime=runtime, coordinator=coordinator, session=session, name=name + ".reduction").functional(session=session))
         rows = route_gather = None
+        active_pipeline = None
         halo = text.convolution_width - 1
         if (mode == "prefill" and row_shard_prefill
                 and row_sharding_fits(runtime, partial, halo=halo, minimum_rows=SHARDED_PREFILL_ROWS,
                                       requests=metadata.lengths.numel(), top_k=text.experts_per_token)):
-            shards = RowShards.of(weights.rank, weights.world, tokens, device, halo=halo)
+            resolved_pipeline = (
+                default_pipelined_prefill(tokens, prefill_a16_max_tokens=prefill_a16_max_tokens)
+                if pipelined_prefill is True
+                else (None if not pipelined_prefill else pipelined_prefill)
+            )
+            can_pipeline = (
+                resolved_pipeline is not None
+                and getattr(workspace, "overlap", False)
+                and metadata.lengths.numel() == 1
+                and tokens % (2 * weights.world) == 0
+                and tokens // (2 * weights.world) >= halo
+                and row_sharding_fits(runtime, partial[:tokens // 2], halo=halo, minimum_rows=1,
+                                      requests=1, top_k=text.experts_per_token)
+            )
+            shard_tokens = tokens // 2 if can_pipeline else tokens
+            if can_pipeline:
+                active_pipeline = resolved_pipeline
+            shards = RowShards.of(weights.rank, weights.world, shard_tokens, device, halo=halo)
             collectives = dict(runtime=runtime, session=session, coordinator=coordinator, examples=examples)
             rows = RowShardCollectives(shards, text.hidden, requests=metadata.lengths.numel(),
                                        name=name + ".rows", **collectives)
             route_gather = PreparedRouteGather(shards, text.experts_per_token, name=name + ".route_gather", **collectives)
         self.rows = rows
+        self.pipeline = active_pipeline
+        self.pipelined_row_shards = active_pipeline is not None
         self.row_reduce = None
         if rows is not None and (self.sample or weights.draft is not None):
             row_in = example("row_reduce_in", (samples, text.hidden), self.reduction_dtype)
@@ -316,9 +359,18 @@ class PreparedDecoder:
                 row_in, row_out, runtime=runtime, coordinator=coordinator,
                 session=session, name=name + ".row_reduce",
             ).functional(session=session)
+        if active_pipeline is not None:
+            attn_tokens = tokens // 2
+            moe_tokens = (tokens // 2) if active_pipeline.split_moe else tokens
+            moe_reserve_sms = int(active_pipeline.moe_reserve_sms) if active_pipeline.split_moe else 0
+        else:
+            attn_tokens = tokens
+            moe_tokens = tokens
+            moe_reserve_sms = 0
         self.layers = [PreparedLayer(index, layer, text, pool, metadata, self.reduce, self.reduction_dtype, mode=mode, tokens=tokens,
             session=session, workspace=workspace, name=f"{name}.layer{index}", examples=examples,
-            rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens)
+            rows=rows, route_gather=route_gather, prefill_a16_max_tokens=prefill_a16_max_tokens,
+            attention_tokens=attn_tokens, expert_tokens=moe_tokens, moe_reserve_sms=moe_reserve_sms)
             for index, layer in enumerate(weights.layers)]
         head_cols = head_rows(weights.head)
         if self.sample:
@@ -334,7 +386,7 @@ class PreparedDecoder:
         else:
             self.logits = self.gather = self.head = None
         self.first_token = torch.full((1,), weights.rank * weights.embedding.shape[0], dtype=torch.int64, device=device)
-        aux_rows = rows.shards.rows if rows is not None else tokens
+        aux_rows = (2 * rows.shards.rows if self.pipelined_row_shards else rows.shards.rows) if rows is not None else tokens
         self.auxiliary = (example("auxiliary", (aux_rows, len(weights.config.draft.taps), text.hidden))
                           if weights.draft is not None else None)
         self.local_logits = scratch.local_logits[:tokens] if self.compact_logits else scratch.local_logits
@@ -348,6 +400,30 @@ class PreparedDecoder:
                 eps=text.eps, session=session, name=name + ".output_mix", examples=examples)
             if self.need_output else None
         )
+        self._pipe_helpers = None
+        self._channel_token = None
+        self.stream_handle = 0
+        if self.pipeline is not None:
+            self._channel_token = persistent_zeros((1,), torch.int8, device)
+            record_numeric_tensor(self._channel_token)
+            self.stream_handle = workspace.auxiliary_stream.cuda_stream
+            helpers = []
+            last_idx = len(self.layers) - 1
+            for index, layer in enumerate(self.layers):
+                next_layer = self.layers[index + 1] if index < last_idx else None
+                next_mix = None if next_layer is None else next_layer.input_mix
+                next_streams = 0 if next_mix is None else next_mix.streams
+                helpers.append(PipelinedLayerHelper(
+                    layer=layer,
+                    rows=rows,
+                    route_gather=route_gather,
+                    stream_handle=self.stream_handle,
+                    next_input_mix=next_mix,
+                    output_mix=self.output_mix if index == last_idx else None,
+                    gather_output=False,
+                    next_stream_count=next_streams,
+                ))
+            self._pipe_helpers = tuple(helpers)
         self._verify_batch = self._init_batched_verify_commit(pool, text, metadata, tokens, device, examples)
 
     def _init_batched_verify_commit(self, pool, text, metadata, tokens, device, examples=None):
@@ -434,6 +510,165 @@ class PreparedDecoder:
     def release_outputs(self):
         self.scratch = self.local_logits = self.auxiliary = None
 
+    def _forward_pipelined(self, hidden, metadata):
+        rows = self.rows
+        half = rows.shards.tokens
+        device = hidden.device
+        channel_token = self._channel_token
+        m_a, m_b = split_prefill_metadata(metadata, half)
+        shard_a = rows.shards.metadata(m_a)
+        shard_b = rows.shards.metadata(m_b)
+        st_a = pack_shard_metadata(shard_a)
+        st_b = pack_shard_metadata(shard_b)
+        own = rows.shards.own_rows
+        state_a = ResidualState((), hidden[:half].index_select(0, own))
+        state_b = ResidualState((), hidden[half:].index_select(0, own))
+        taps = []
+        hidden_width = rows.columns
+        top_k = self.layers[0].text.experts_per_token
+        split_moe = self.pipeline.split_moe
+        helpers = self._pipe_helpers
+        n_layers = len(self.layers)
+
+        if 0 in self.taps:
+            taps.append(torch.cat((state_a.partial, state_b.partial), dim=0))
+
+        layer0 = self.layers[0]
+        if layer0.input_mix is None:
+            streams_a = tuple(norm(hidden[:half]) for norm in layer0.input_norms)
+            streams_b = tuple(norm(hidden[half:]) for norm in layer0.input_norms)
+        else:
+            raise ValueError("pipelined Inkling 2 decoder expects layer 0 to normalize replicated embeddings")
+
+        pending_pm_b = None
+        norm_a = norm_b = None
+
+        for index, (layer, helper) in enumerate(zip(self.layers, helpers, strict=True)):
+            if pending_pm_b is not None:
+                order_barrier(streams_a[0], [channel_token])
+            _, attn_part_a, _ = layer.attention.attend(streams_a, m_a)
+            wait_rest_b = None
+            if pending_pm_b is not None:
+                prev_helper = helpers[index - 1]
+                if prev_helper.ev_post_mlp_b_s0 is not None and getattr(layer.attention, "supports_staged_streams", False):
+                    nb_b, np_b, streams_b = prev_helper.wait_post_mlp_stream0(pending_pm_b, attn_part_a)
+                    state_b = ResidualState(nb_b, np_b)
+                    staged_pm_b = pending_pm_b
+                    wait_rest_b = lambda dep, ph=prev_helper, pm=staged_pm_b: ph.finish_post_mlp_rest(pm, dep)
+                else:
+                    nb_b, np_b, streams_b = prev_helper.finish_post_mlp(pending_pm_b, attn_part_a)
+                    state_b = ResidualState(nb_b, np_b)
+                pending_pm_b = None
+                if index in self.taps:
+                    taps.append(torch.cat((state_a.partial, state_b.partial), dim=0))
+
+            if split_moe:
+                mlp_in_a = torch.empty((half, hidden_width), dtype=torch.bfloat16, device=device)
+                ids_a = torch.empty((half, top_k), dtype=torch.int32, device=device)
+                w_a = torch.empty((half, top_k), dtype=torch.float32, device=device)
+                mlp_in_b = torch.empty((half, hidden_width), dtype=torch.bfloat16, device=device)
+                ids_b = torch.empty((half, top_k), dtype=torch.int32, device=device)
+                w_b = torch.empty((half, top_k), dtype=torch.float32, device=device)
+            else:
+                mlp_in = torch.empty((self.tokens, hidden_width), dtype=torch.bfloat16, device=device)
+                ids_all = torch.empty((self.tokens, top_k), dtype=torch.int32, device=device)
+                w_all = torch.empty((self.tokens, top_k), dtype=torch.float32, device=device)
+                mlp_in_a = mlp_in_b = mlp_in
+                ids_a = ids_b = ids_all
+                w_a = w_b = w_all
+
+            p_pa_a = helper.start_post_attn(
+                which="a", attn_partial=attn_part_a, state=state_a, shard_tensors=st_a,
+                mlp_input_out=mlp_in_a, route_ids_out=ids_a, route_weights_out=w_a,
+                row_start=0, row_end=half, channel_token=channel_token,
+            )
+            order_barrier(streams_b[0], [channel_token])
+            if wait_rest_b is not None:
+                _, attn_part_b, _ = layer.attention.attend(streams_b, m_b, wait_rest_streams=wait_rest_b)
+            else:
+                _, attn_part_b, _ = layer.attention.attend(streams_b, m_b)
+            attn_out_a = helper.finish_post_attn(p_pa_a, attn_part_b)
+
+            if split_moe:
+                p_pa_b = helper.start_post_attn(
+                    which="b", attn_partial=attn_part_b, state=state_b, shard_tensors=st_b,
+                    mlp_input_out=mlp_in_b, route_ids_out=ids_b, route_weights_out=w_b,
+                    row_start=0, row_end=half, channel_token=channel_token,
+                    dependencies=(attn_out_a,),
+                )
+                order_barrier(mlp_in_a, [channel_token])
+                expert_part_a = layer.experts(mlp_in_a, ids_a, w_a)
+                attn_out_b = helper.finish_post_attn(p_pa_b, expert_part_a)
+
+                p_pm_a = helper.start_post_mlp(
+                    which="a", expert_partial=expert_part_a, part_start=0, part_end=half,
+                    state=state_a, attn_out=attn_out_a, shard_tensors=st_a, channel_token=channel_token,
+                    dependencies=(attn_out_b,),
+                )
+                order_barrier(mlp_in_b, [channel_token])
+                expert_part_b = layer.experts(mlp_in_b, ids_b, w_b)
+                nb_a, np_a, out_a = helper.finish_post_mlp(p_pm_a, expert_part_b)
+                state_a = ResidualState(nb_a, np_a)
+
+                if index + 1 < n_layers:
+                    streams_a = out_a
+                    pending_pm_b = helper.start_post_mlp(
+                        which="b", expert_partial=expert_part_b, part_start=0, part_end=half,
+                        state=state_b, attn_out=attn_out_b, shard_tensors=st_b, channel_token=channel_token,
+                        dependencies=(state_a.partial,),
+                    )
+                else:
+                    norm_a = out_a[0] if out_a else None
+                    p_pm_b = helper.start_post_mlp(
+                        which="b", expert_partial=expert_part_b, part_start=0, part_end=half,
+                        state=state_b, attn_out=attn_out_b, shard_tensors=st_b, channel_token=channel_token,
+                        dependencies=(state_a.partial,),
+                    )
+                    nb_b, np_b, out_b = helper.finish_post_mlp(p_pm_b, state_a.partial, channel_token=channel_token)
+                    state_b = ResidualState(nb_b, np_b)
+                    norm_b = out_b[0] if out_b else None
+            else:
+                p_pa_b = helper.start_post_attn(
+                    which="b", attn_partial=attn_part_b, state=state_b, shard_tensors=st_b,
+                    mlp_input_out=mlp_in, route_ids_out=ids_all, route_weights_out=w_all,
+                    row_start=half, row_end=self.tokens, channel_token=channel_token,
+                    dependencies=(attn_out_a,),
+                )
+                attn_out_b = helper.finish_post_attn(p_pa_b, attn_out_a)
+                expert_partial = layer.experts(mlp_in, ids_all, w_all)
+
+                p_pm_a = helper.start_post_mlp(
+                    which="a", expert_partial=expert_partial, part_start=0, part_end=half,
+                    state=state_a, attn_out=attn_out_a, shard_tensors=st_a, channel_token=channel_token,
+                )
+                nb_a, np_a, out_a = helper.finish_post_mlp(p_pm_a, expert_partial)
+                state_a = ResidualState(nb_a, np_a)
+
+                if index + 1 < n_layers:
+                    streams_a = out_a
+                    pending_pm_b = helper.start_post_mlp(
+                        which="b", expert_partial=expert_partial, part_start=half, part_end=self.tokens,
+                        state=state_b, attn_out=attn_out_b, shard_tensors=st_b, channel_token=channel_token,
+                        dependencies=(state_a.partial,),
+                    )
+                else:
+                    norm_a = out_a[0] if out_a else None
+                    p_pm_b = helper.start_post_mlp(
+                        which="b", expert_partial=expert_partial, part_start=half, part_end=self.tokens,
+                        state=state_b, attn_out=attn_out_b, shard_tensors=st_b, channel_token=channel_token,
+                        dependencies=(state_a.partial,),
+                    )
+                    nb_b, np_b, out_b = helper.finish_post_mlp(p_pm_b, state_a.partial, channel_token=channel_token)
+                    state_b = ResidualState(nb_b, np_b)
+                    norm_b = out_b[0] if out_b else None
+
+        if not self.need_output:
+            return None, taps
+        normalized = torch.cat((norm_a, norm_b), dim=0)
+        if self.taps:
+            taps.append(normalized)
+        return normalized, taps
+
     def __call__(self, metadata):
         w, t, m = self.weights, self.weights.config.text, metadata
         embedded = embedding_rows(w.embedding, m.token_ids, self.first_token)
@@ -447,42 +682,61 @@ class PreparedDecoder:
         if self.vision_state is not None and self.mode == "prefill":
             self.vision_state.inject(m, hidden)
         hidden = torch.where((m.positions >= 0)[:, None], hidden, 0)
-        shard = None
-        if self.rows is not None:
-            shard = self.rows.shards.metadata(m)
-            state = ResidualState((), hidden.index_select(0, self.rows.shards.own_rows))
+        if self.pipeline is not None:
+            normalized, taps = self._forward_pipelined(hidden, m)
+            commit_records = ()
+            if not self.need_output:
+                return None, None, None, commit_records
         else:
-            state = ResidualState((), hidden)
-        records, taps = [], []
-        slabs = self._alloc_verify_slabs(hidden.device)
-        for index, layer in enumerate(self.layers):
-            if w.draft is not None and index in w.config.draft.taps:
-                taps.append(state.partial)
-            if slabs is not None:
-                state, _ = layer(state, m, verify_batch=slabs.for_layer(index, self._verify_batch.local_indices[index]))
+            shard = None
+            if self.rows is not None:
+                shard = self.rows.shards.metadata(m)
+                state = ResidualState((), hidden.index_select(0, self.rows.shards.own_rows))
             else:
-                state, record = layer(state, m, shard)
-                if self.mode == "verify":
-                    records.append(record)
-                del record
-        commit_records = slabs if slabs is not None else tuple(records)
-        if not self.need_output:
-            return None, None, None, commit_records
-        normalized = self.output_mix((*state.blocks, state.partial))[0]
-        if w.draft is not None:
-            taps.append(normalized)
+                state = ResidualState((), hidden)
+            records, taps = [], []
+            slabs = self._alloc_verify_slabs(hidden.device)
+            for index, layer in enumerate(self.layers):
+                if w.draft is not None and index in w.config.draft.taps:
+                    taps.append(state.partial)
+                if slabs is not None:
+                    state, _ = layer(state, m, verify_batch=slabs.for_layer(index, self._verify_batch.local_indices[index]))
+                else:
+                    state, record = layer(state, m, shard)
+                    if self.mode == "verify":
+                        records.append(record)
+                    del record
+            commit_records = slabs if slabs is not None else tuple(records)
+            if not self.need_output:
+                return None, None, None, commit_records
+            normalized = self.output_mix((*state.blocks, state.partial))[0]
+            if w.draft is not None:
+                taps.append(normalized)
         auxiliary = torch.stack(taps, dim=1) if taps else None
         if not self.sample:
             return None, None, auxiliary, commit_records
         if self.compact_logits:
             if self.rows is not None:
-                normalized = self.rows.gather(normalized)
+                if self.pipelined_row_shards:
+                    half_shard = self.rows.shards.rows
+                    normalized = torch.cat((
+                        self.rows.gather(normalized[:half_shard]),
+                        self.rows.gather(normalized[half_shard:]),
+                    ), dim=0)
+                else:
+                    normalized = self.rows.gather(normalized)
             local = self.logits(normalized)
             return normalized, local, auxiliary, commit_records
         if self.rows is not None:
-            local_idx = m.sample_indices.long() - self.rows.shards.offset
-            owned = (local_idx >= 0) & (local_idx < self.rows.shards.rows)
-            picked = normalized.index_select(0, local_idx.clamp(0, self.rows.shards.rows - 1))
+            if self.pipelined_row_shards:
+                owned, local_row = pipelined_row_lookup(
+                    m.sample_indices, self.rows.shards.tokens, self.rows.shards
+                )
+                picked = normalized.index_select(0, local_row)
+            else:
+                local_idx = m.sample_indices.long() - self.rows.shards.offset
+                owned = (local_idx >= 0) & (local_idx < self.rows.shards.rows)
+                picked = normalized.index_select(0, local_idx.clamp(0, self.rows.shards.rows - 1))
             picked = torch.where(owned[:, None], picked, 0)
             sampled_hidden = self.row_reduce(
                 picked if picked.dtype == self.reduction_dtype else picked.to(self.reduction_dtype)
