@@ -26,7 +26,10 @@ context, vision support, and bundled DSpark drafting (7 drafts default).
   shapes), `--expert-scale-compression csf`
   (saves ~3.58 GiB/rank estimated at TP4 with two shared scale scratch buffers),
   `--online-mxfp8` (`--online-mxfp8-scope all|with-vocabulary-head`, target
-  projections only), `--draft-head-quantization nvfp4|mxfp8`,
+  projections only; on SM121, wide prefill attention projections with
+  `tokens >= 2,048` and `out_features >= 1,536` use native MXFP8 W8A8 while
+  narrow projections, short prefill/decode/verify, and SM120 stay on A16),
+  `--draft-head-quantization nvfp4|mxfp8`,
   `--draft-body-quantization mxfp8`, `--markov-head-quantization nvfp4|mxfp8|fp8`,
   and `--row-shard-prefill` (multi-host TP4 RoCE prefill chunks `>= 2,048`
   tokens). These optional flags have unit and SM120 CUDA parity checks; full

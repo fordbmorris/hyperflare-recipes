@@ -45,6 +45,28 @@ from ignition.preparation.rebuild_manifest import weight_container
 
 RELATIVE_RANK = 16
 _SM120_MAX_PREFILL_BIAS_BYTES = 512 << 20
+_QUANTIZED_PREFILL_MIN_TOKENS = 2048
+_QUANTIZED_PREFILL_MIN_OUT_FEATURES = 1536
+
+
+def attention_projection_activation_mode(*, mode: str, tokens: int, out_features: int, device: torch.device) -> str:
+    """Select the activation mode for a quantized Inkling 2 attention projection.
+
+    On SM121 (NVIDIA GB10), wide prefill projections (``tokens >= 2048`` and
+    ``out_features >= 1536``) use native MXFP8 W8A8 (``"quantized"``), while
+    narrow projections (such as global K/V+lags), short prefill, decode,
+    verification, and all non-SM121 devices fail closed to ``"a16"``.
+    """
+    if (
+        mode == "prefill"
+        and tokens >= _QUANTIZED_PREFILL_MIN_TOKENS
+        and out_features >= _QUANTIZED_PREFILL_MIN_OUT_FEATURES
+        and device is not None
+        and getattr(device, "type", None) == "cuda"
+        and tuple(torch.cuda.get_device_capability(device)) == (12, 1)
+    ):
+        return "quantized"
+    return "a16"
 
 
 def _ring_4d(rings, ring_len, kv_heads, dim):
@@ -390,7 +412,13 @@ class PreparedAttention(torch.nn.Module):
             prepare_projection(
                 source, weight, example(f"inkling.attention.projection{index}", (tokens, width)),
                 session=session, name=f"{name}.projection{index}", workspace=workspace,
-                activation_mode="a16" if not isinstance(weight, torch.Tensor) else "auto",
+                activation_mode=(
+                    "auto"
+                    if isinstance(weight, torch.Tensor)
+                    else attention_projection_activation_mode(
+                        mode=mode, tokens=tokens, out_features=width, device=device,
+                    )
+                ),
             ).functional(session=session)
             for index, (weight, width) in enumerate(zip(weights.projections, self.columns.widths(), strict=True))
         )
@@ -400,7 +428,13 @@ class PreparedAttention(torch.nn.Module):
             attended, weights.output,
             example("inkling.attention.partial", (tokens, text.hidden), partial_dtype),
             session=session, name=f"{name}.output", workspace=workspace,
-            activation_mode="a16" if not isinstance(weights.output, torch.Tensor) else "auto",
+            activation_mode=(
+                "auto"
+                if isinstance(weights.output, torch.Tensor)
+                else attention_projection_activation_mode(
+                    mode=mode, tokens=tokens, out_features=text.hidden, device=device,
+                )
+            ),
         ).functional(session=session)
         query = example("inkling.attention.query", (tokens, self.heads, self.dim))
         output = example("inkling.attention.output", (tokens, self.heads, self.dim))
