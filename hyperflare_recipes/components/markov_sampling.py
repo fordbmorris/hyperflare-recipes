@@ -159,6 +159,32 @@ def _row_scaled_projection(Source, Head, HeadScale, Output, V: tl.constexpr,
     tl.store(Output + row * V + token, bias, inside)
 
 
+@triton.jit
+def _row_scaled_projection_batched(Source, Head, HeadScale, Output, V: tl.constexpr,
+                                   RANK: tl.constexpr, BATCH: tl.constexpr,
+                                   BLOCK_V: tl.constexpr, BLOCK_B: tl.constexpr,
+                                   CHUNK: tl.constexpr):
+    block_v = tl.program_id(0)
+    block_b = tl.program_id(1)
+    token = block_v * BLOCK_V + tl.arange(0, BLOCK_V)
+    inside = token < V
+    rows = block_b * BLOCK_B + tl.arange(0, BLOCK_B)
+    r_valid = rows < BATCH
+    h_scale = tl.load(HeadScale + token, inside, other=0.0).to(tl.float32)
+    acc = tl.zeros((BLOCK_V, BLOCK_B), dtype=tl.float32)
+    for start in tl.static_range(0, RANK, CHUNK):
+        cols = start + tl.arange(0, CHUNK)
+        # E4M3 -> BF16 widening is exact for every finite E4M3 value; tl.dot accumulates in FP32.
+        w = tl.load(Head + token[:, None].to(tl.int64) * RANK + cols[None, :],
+                    inside[:, None], other=0.0).to(tl.bfloat16)
+        emb = tl.load(Source + rows[:, None].to(tl.int64) * RANK + cols[None, :],
+                      r_valid[:, None], other=0.0)
+        acc = tl.dot(w, tl.trans(emb), acc=acc)
+    acc = acc * h_scale[:, None]
+    tl.store(Output + rows[None, :].to(tl.int64) * V + token[:, None],
+             acc, inside[:, None] & r_valid[None, :])
+
+
 class PreparedRowScaledFP8MarkovProjection:
     """Write FP32 transition bias from BF16 embeddings and row-scaled E4M3 weights."""
 
@@ -178,9 +204,21 @@ class PreparedRowScaledFP8MarkovProjection:
 
     def prepare(self):
         weight = self.weight
+        batch = self.source.shape[0]
+        if batch >= 2 and weight.in_features % 64 == 0:
+            block_b = 16 if batch <= 16 else 32
+            self.kernel = prepare_triton(
+                _row_scaled_projection_batched,
+                (self.source, weight.values, weight.scale, self.output),
+                (triton.cdiv(weight.out_features, 128), triton.cdiv(batch, block_b), 1),
+                V=weight.out_features, RANK=weight.in_features, BATCH=batch,
+                BLOCK_V=128, BLOCK_B=block_b, CHUNK=64,
+                num_warps=4, enable_fp_fusion=False,
+            )
+            return
         self.kernel = prepare_triton(_row_scaled_projection,
             (self.source, weight.values, weight.scale, self.output),
-            (triton.cdiv(weight.out_features, 256), self.source.shape[0], 1),
+            (triton.cdiv(weight.out_features, 256), batch, 1),
             V=weight.out_features, RANK=weight.in_features, BLOCK=256, CHUNK=64,
             num_warps=4, enable_fp_fusion=False)
 
