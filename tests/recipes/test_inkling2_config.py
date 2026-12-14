@@ -81,3 +81,86 @@ def test_small_rejects_mini_expert_geometry(small):
     small["text_config"].update(hidden_size=2304, intermediate_size=1152, n_routed_experts=128)
     with pytest.raises(ValueError, match="geometry"):
         ModelConfig.from_dict(small)
+
+
+@pytest.mark.parametrize(
+    "qcfg",
+    [
+        {"quant_algo": "NVFP4"},
+        {"quant_algo": "MXFP8"},
+        {
+            "quant_method": "modelopt",
+            "quant_algo": "MIXED_PRECISION",
+            "quantized_layers": {
+                "model.language_model.layers.0.mlp.experts": {"quant_algo": "NVFP4"},
+                "model.language_model.layers.40.mlp.experts": {"quant_algo": "MXFP8"},
+            },
+        },
+        {"quant_method": "modelopt", "quant_algo": "MIXED_PRECISION"},
+    ],
+)
+def test_small_accepts_nvfp4_mxfp8_and_mixed_precision(small, qcfg):
+    small["quantization_config"] = qcfg
+    model = ModelConfig.from_dict(small)
+    assert model.quantization["quant_algo"] == qcfg["quant_algo"]
+
+
+@pytest.mark.parametrize(
+    "qcfg,match",
+    [
+        ({"quant_algo": "FP8"}, "NVFP4, MXFP8, or MIXED_PRECISION"),
+        ({"quant_algo": "MIXED_PRECISION", "quantized_layers": []}, "mapping"),
+    ],
+)
+def test_small_rejects_unsupported_or_malformed_quant_algo(small, qcfg, match):
+    small["quantization_config"] = qcfg
+    with pytest.raises(ValueError, match=match):
+        ModelConfig.from_dict(small)
+
+
+def test_small_inspect_replacement_handles_csf_for_mxfp8_and_mixed(small, tmp_path):
+    from hyperflare_recipes.parameters import ExpertScaleCompressionParameters, ParameterContext
+    from hyperflare_recipes.recipes.inkling2.recipe import RECIPE, inspect_replacement
+    from ignition.cli import UsageError
+
+    base = RECIPE.checkpoints[0]
+    assert "csf" in base.scale_compressed_device_bytes
+
+    nvfp4_dir = tmp_path / "nvfp4"
+    nvfp4_dir.mkdir()
+    (nvfp4_dir / "config.json").write_text(json.dumps(small))
+    assert inspect_replacement(nvfp4_dir, base) is None
+
+    mxfp8_dir = tmp_path / "mxfp8"
+    mxfp8_dir.mkdir()
+    (mxfp8_dir / "config.json").write_text(json.dumps(dict(small, quantization_config={"quant_algo": "MXFP8"})))
+    adjusted_mx = inspect_replacement(mxfp8_dir, base)
+    assert adjusted_mx is not None
+    assert dict(adjusted_mx.scale_compressed_device_bytes) == {}
+    with pytest.raises(UsageError, match="does not prepare this scale encoding"):
+        ExpertScaleCompressionParameters(encoding="csf").validate(
+            ParameterContext(checkpoint=adjusted_mx, recipe=RECIPE, world_size=4)
+        )
+
+    mixed_dir = tmp_path / "mixed_precision"
+    mixed_dir.mkdir()
+    (mixed_dir / "config.json").write_text(
+        json.dumps(dict(small, quantization_config={"quant_algo": "MIXED_PRECISION"}))
+    )
+    adjusted_mixed = inspect_replacement(mixed_dir, base)
+    assert adjusted_mixed is not None
+    assert dict(adjusted_mixed.scale_compressed_device_bytes) == {"csf": base.device_bytes}
+    ExpertScaleCompressionParameters(encoding="csf").validate(
+        ParameterContext(checkpoint=adjusted_mixed, recipe=RECIPE, world_size=4)
+    )
+
+
+@pytest.mark.parametrize("algo", ("MXFP8", "MIXED_PRECISION"))
+def test_inkling2_parallax_rejects_non_nvfp4_checkpoints(small, tmp_path, algo):
+    import torch
+    from hyperflare_recipes.recipes.inkling2_parallax.weights import load_inkling2_parallax_weights
+
+    cfg = dict(small, quantization_config={"quant_algo": algo})
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    with pytest.raises(ValueError, match="Inkling-2 Parallax requires an NVFP4 checkpoint"):
+        load_inkling2_parallax_weights(tmp_path, torch.device("cpu"), parallax=None, storage=None)

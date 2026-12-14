@@ -179,8 +179,33 @@ def usage(prepared):
     return tuple(RankUsage(rank["pages"], rank["free_device_bytes"]) for rank in report.get("ranks", (report,)))
 
 
+def inspect_replacement(metadata, replacement):
+    """Clear pure-NVFP4 CSF VRAM credit when a replacement checkpoint contains MXFP8 experts."""
+    import json
+
+    config_path = metadata / "config.json"
+    if not config_path.is_file():
+        return None
+    raw = json.loads(config_path.read_text())
+    qcfg = raw.get("quantization_config")
+    if not isinstance(qcfg, dict):
+        return None
+    algo = qcfg.get("quant_algo")
+    if algo == "MXFP8":
+        return replace(replacement, scale_compressed_device_bytes=MappingProxyType({}))
+    if algo == "MIXED_PRECISION" and replacement.scale_compressed_device_bytes:
+        return replace(
+            replacement,
+            scale_compressed_device_bytes=MappingProxyType(
+                {encoding: replacement.device_bytes for encoding in replacement.scale_compressed_device_bytes}
+            ),
+        )
+    return None
+
+
 RECIPE = Recipe(name="inkling2", served_model_name="Inkling-2-Small-NVFP4", prepare=prepare, usage=usage,
     sampling_defaults=SAMPLING_DEFAULTS,
+    inspect_replacement=inspect_replacement,
     checkpoints=(Checkpoint(alias="inkling-2-small-nvfp4", repository="/data/models/Inkling-2-Small-NVFP4",
         revision="local", architecture="Inkling2ForConditionalGeneration", stored_bytes=344_366_116_864,
         device_bytes=344_366_116_864, expansion_bytes=5_673_717_760, draft_bytes=2_684_203_392,
