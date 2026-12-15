@@ -15,7 +15,7 @@ from ignition.preparation.scratch import prime_owners
 from ignition.preparation.tuning import benchmark_resource, declare, register_finalizer
 
 from .native_operator import (
-    is_sm120,
+    is_sm12x,
     load_b12x_symbol,
     operand_aligned,
     persistent_zero_buffer,
@@ -116,8 +116,8 @@ def supports_relative_decode(
     sink=None,
     gated=None,
 ) -> bool:
-    """Whether SM120 TMA direct relative decode/verify attention supports this layer."""
-    if not is_sm120(query.device) or query.dtype != torch.bfloat16:
+    """Whether SM120/SM121 TMA direct relative decode/verify attention supports this layer."""
+    if not is_sm12x(query.device) or query.dtype != torch.bfloat16:
         return False
     relative_decode = load_b12x_symbol("b12x.attention.relative_decode")
     if relative_decode is None:
@@ -325,6 +325,7 @@ class PreparedRelativeDecodeAttention:
             return PreparedCall(
                 run=lambda: state.run(binding),
                 output=operands["gated"],
+                produce=operands["q"].zero_,
                 owners=(*prime_owners(workspace, sc, binding), operands),
             )
 
