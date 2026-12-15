@@ -26,9 +26,13 @@ class PreparedGeneration:
         context_factory=None,
         sample=True,
         absorb_context=None,
+        vocabulary_parallel=False,
+        sampling_runtime=None,
+        logprob_runtime=None,
     ):
         self.decoder, self.batch = decoder, batch
         self.sample = bool(sample)
+        self.vocabulary_parallel = bool(vocabulary_parallel)
         self.absorb_context = self.sample if absorb_context is None else bool(absorb_context)
         self.validation = PreparedAllReduce(
             batch.validation_input,
@@ -48,11 +52,30 @@ class PreparedGeneration:
             frame,
             sequence,
         )
-        self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows])
-        self.completion.prepare()
-        if self.sample:
-            prepare_sampling_broadcast(self.completion, runtime=decoder.head.gather.runtime, session=session,
-                coordinator=coordinator, name=name + ".sampling")
+        if self.vocabulary_parallel:
+            from .vocabulary_sampling import PreparedVocabularyParallelSampling
+
+            local_logits = decoder.local_logits
+            start = decoder.weights.shard.rank * local_logits.shape[-1]
+            self.completion = PreparedVocabularyParallelSampling(
+                local_logits,
+                *args,
+                start=start,
+                runtime=sampling_runtime,
+                logprob_runtime=logprob_runtime,
+                session=session,
+                coordinator=coordinator,
+                name=name + ".sampling",
+                sample_enabled=b.sample_enabled[:rows],
+                sample=self.sample,
+            )
+            self.completion.prepare()
+        else:
+            self.completion = PreparedSampling(decoder.scratch.logits, *args, sample_enabled=b.sample_enabled[:rows])
+            self.completion.prepare()
+            if self.sample:
+                prepare_sampling_broadcast(self.completion, runtime=decoder.head.gather.runtime, session=session,
+                    coordinator=coordinator, name=name + ".sampling")
         self.completion.functional(session=session)
         self.context = None
         if self.absorb_context and decoder.weights.draft is not None:
@@ -68,7 +91,9 @@ class PreparedGeneration:
                 workspace=workspace,
             )
         self.compilation_variant = (
-            "sample" if self.sample else ("record_context" if self.context is not None else "record")
+            ("vocabulary_parallel_sample" if self.vocabulary_parallel else "sample")
+            if self.sample
+            else ("record_context" if self.context is not None else "record")
         )
         decoder.release_outputs()
         self.validation.functional(session=session)

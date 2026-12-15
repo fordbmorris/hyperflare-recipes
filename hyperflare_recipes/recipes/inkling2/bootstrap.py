@@ -138,6 +138,10 @@ class PreparationConfig(BasePreparationConfig):
         return bool(self.parameters.row_shard_prefill)
 
     @property
+    def vocabulary_parallel_sampling(self) -> bool:
+        return bool(self.parameters.vocabulary_parallel_sampling)
+
+    @property
     def packed_prefill(self) -> bool:
         return self.parameters.packed_prefill.enabled
 
@@ -258,27 +262,33 @@ def _collective_runtimes(config, group, device, *, coordinator, core_storage, hi
         return None, None, None, None
     tokens = max(config.prefill_chunk_size, config.decode_tokens)
     vocabulary_rows = max(config.decode_samples, slots)
+    use_vp = config.vocabulary_parallel_sampling and world > 1
     if coordinator.spans_hosts:
         # One-shot reductions cover decode and verification rows and the drafter's block of every request;
-        # prefill chunks reduce through the pipelined two-shot path. The largest gather is each rank's FP32
-        # vocabulary partition of every sampled row, carried as BF16 column pairs: 4 * local_vocabulary
-        # bytes per row. A row of the other gathers is at most 1024 bytes (the FP32 log-probability summary),
-        # and the packed sampling results of all rows fit in one vocabulary row.
+        # prefill chunks reduce through the pipelined two-shot path. When vocabulary-parallel sampling is
+        # enabled, no full FP32 vocabulary AllGather runs and the largest gather is 1024 B/row for logprobs.
+        gather_bytes = (
+            max(config.decode_samples, vocabulary_rows) * 1024
+            if use_vp
+            else vocabulary_rows * local_vocabulary * 4
+        )
         runtime = create_roce_runtime(group, device,
             max_tokens=max(config.decode_tokens, slots * draft_block if config.drafting else 0), pipe_tokens=tokens,
-            hidden_size=hidden, gather_bytes=vocabulary_rows * local_vocabulary * 4,
+            hidden_size=hidden, gather_bytes=gather_bytes,
             ring=config.roce_ring, ring_open=config.roce_chain, core_storage=core_storage)
-        drafting = runtime if config.drafting else None
-        return runtime, runtime, drafting, drafting
+        vocab_rt = None if use_vp else runtime
+        summary_rt = runtime if (config.drafting or use_vp) else None
+        return runtime, vocab_rt, summary_rt, summary_rt
     ipc = core_storage.peer_storage
     runtime = create_all_reduce_runtime(group, device, max_tokens=min(tokens, 1024),
         hidden_size=hidden, element_bytes=4, ipc=ipc)
-    vocabulary = create_all_gather_runtime(group, device, max_rows=vocabulary_rows,
-        columns=2 * local_vocabulary * world, ipc=ipc)
-    sampling = (create_all_gather_runtime(group, device, max_rows=config.decode_samples,
-        columns=64 * world, ipc=ipc) if config.drafting else None)
-    logprob = (create_all_gather_runtime(group, device, max_rows=config.decode_samples,
-        columns=512 * world, ipc=ipc) if config.drafting else None)
+    vocabulary = (None if use_vp else create_all_gather_runtime(group, device, max_rows=vocabulary_rows,
+        columns=2 * local_vocabulary * world, ipc=ipc))
+    summary_rows = max(config.decode_samples, vocabulary_rows) if use_vp else config.decode_samples
+    sampling = (create_all_gather_runtime(group, device, max_rows=summary_rows,
+        columns=64 * world, ipc=ipc) if (config.drafting or use_vp) else None)
+    logprob = (create_all_gather_runtime(group, device, max_rows=summary_rows,
+        columns=512 * world, ipc=ipc) if (config.drafting or use_vp) else None)
     return runtime, vocabulary, sampling, logprob
 
 
@@ -288,6 +298,7 @@ def preparation_identity_payload(
     draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
     online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None,
     row_shard_prefill=False, kv_cache_dtype="fp8",
+    vocabulary_parallel_sampling=False,
 ):
     """Build the canonical Inkling 2 preparation/tuning cache identity payload."""
     payload = {
@@ -317,6 +328,8 @@ def preparation_identity_payload(
         payload["row_shard_prefill"] = True
     if kv_cache_dtype != "fp8":
         payload["kv_cache_dtype"] = kv_cache_dtype
+    if vocabulary_parallel_sampling:
+        payload["vocabulary_parallel_sampling"] = True
     return payload
 
 
@@ -326,23 +339,36 @@ def preparation_identity(model, headers, **kwargs) -> str:
 
 
 class _Softcapped:
-    def __init__(self, projection, softcap):
-        self.projection, self.softcap = projection, softcap
+    def __init__(self, projection, softcap, valid_columns=None):
+        self.projection, self.softcap, self.valid_columns = projection, softcap, valid_columns
 
     def __call__(self, source):
-        return self.softcap * torch.tanh(self.projection(source) / self.softcap)
+        capped = self.softcap * torch.tanh(self.projection(source) / self.softcap)
+        return capped if self.valid_columns is None else torch.where(self.valid_columns, capped, float("-inf"))
 
 
 class InklingResume(PreparedResume):
     """Resumed sampling from the last hidden state through the softcapped FP32 vocabulary shards.
 
-    The gathered logits stop at the valid vocabulary size, so the sampler never
-    reads the masked IDs.
+    The gathered logits stop at the valid vocabulary size; vocabulary-parallel shards mask
+    padded columns from `valid_vocabulary` on with `-inf`.
     """
 
-    def __init__(self, weights, *args, **kwargs):
-        super().__init__(weights, *args, logits_dtype=torch.float32, **kwargs)
-        self.projection = _Softcapped(self.projection, weights.config.text.softcap)
+    def __init__(self, weights, *args, vocabulary_parallel=False, **kwargs):
+        super().__init__(weights, *args, logits_dtype=torch.float32,
+                         vocabulary_parallel=vocabulary_parallel, **kwargs)
+        valid_columns = None
+        if vocabulary_parallel:
+            from ignition.preparation.persistent import persistent_copy
+            from ignition.preparation.tensor_metadata import record_numeric_tensor
+
+            width = weights.embedding.shape[0]
+            device = weights.embedding.device
+            valid_columns = persistent_copy(
+                weights.rank * width + torch.arange(width, device=device) < weights.config.text.valid_vocabulary
+            )
+            record_numeric_tensor(valid_columns)
+        self.projection = _Softcapped(self.projection, weights.config.text.softcap, valid_columns)
 
 
 @torch.no_grad()
@@ -450,6 +476,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             expert_scale_compression=config.expert_scale_compression,
             row_shard_prefill=config.row_shard_prefill,
             kv_cache_dtype=config.kv_cache_dtype,
+            vocabulary_parallel_sampling=config.vocabulary_parallel_sampling,
         )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -487,6 +514,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
         model, shard, config.prefill_chunk_size, max(1, config.packed_prefill_max_batch), device
     )
     decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
+    use_vp_sampling = config.vocabulary_parallel_sampling and world > 1
     collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
                        vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill)
     speculation = None
@@ -533,13 +561,16 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         m = Metadata.allocate(capacity, rows, blocks, device)
                         storage = prefill_storage if mode == "prefill" else decode_storage
                         decoder = decoder_type(mode_weights, None, storage.rows(capacity, rows), m, pool,
-                            mode=mode, session=session, workspace=arena, name=name, sample=sample, **collectives)
+                            mode=mode, session=session, workspace=arena, name=name, sample=sample,
+                            vocabulary_parallel=use_vp_sampling, **collectives)
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         ctx_factory = (prefill_context_factory if mode == "prefill" else decode_context_factory) if enabled else None
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
-                            context_factory=ctx_factory, sample=sample, absorb_context=enabled)
+                            context_factory=ctx_factory, sample=sample, absorb_context=enabled,
+                            vocabulary_parallel=use_vp_sampling,
+                            sampling_runtime=sampling_runtime, logprob_runtime=logprob_runtime)
                         fields = (*forward_inputs, *(vision_prefill.buffers() if mode == "prefill" and vision_prefill else ()))
                         add(name, forward, kind, rows, capacity if mode == "prefill" else 1, fields, enabled)
             for batch_rows, req_tokens, packed_tokens in config.packed_prefill_shapes:
@@ -564,6 +595,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     workspace=arena,
                     name=name,
                     sample=True,
+                    vocabulary_parallel=use_vp_sampling,
                     **packed_collectives,
                 )
                 batch = PreparedBatch(
@@ -590,6 +622,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                     context_factory=ctx_factory,
                     sample=True,
                     absorb_context=enabled,
+                    vocabulary_parallel=use_vp_sampling,
+                    sampling_runtime=sampling_runtime,
+                    logprob_runtime=logprob_runtime,
                 )
                 add(name, forward, "terminal_prefill", batch_rows, req_tokens, forward_inputs, enabled, packed_tokens)
         if speculation is not None:
@@ -612,7 +647,9 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                 name = f"resume{capacity}" + suffix
                 forward = InklingResume(weights, requests, pool, inputs, completion, frame, sequence, rows=capacity,
                     runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                    session=session, name=name, workspace=arena)
+                    session=session, name=name, workspace=arena,
+                    vocabulary_parallel=use_vp_sampling,
+                    sampling_runtime=sampling_runtime, logprob_runtime=logprob_runtime)
                 add(name, forward, "resume", capacity, 1, (*row_inputs, "sampling_grammar_mask"), enabled)
                 for mode in ("init", "restore", "snapshot"):
                     name = f"{mode}{capacity}" + suffix
