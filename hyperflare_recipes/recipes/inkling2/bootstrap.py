@@ -48,6 +48,7 @@ from ignition.progress import phase
 from .config import ModelConfig
 from .contract import prepare as prepare_contract
 from .decoder import PreparedDecoder, Scratch
+from .experts import PREFILL_A16_MAX_TOKENS
 from .vocabulary import head_rows
 from .weights import ModelWeights
 from .pool import PAGE_TOKENS, ContinuationPool, RankGeometry, continuation_layout, page_specs
@@ -74,6 +75,7 @@ class PreparationConfig(BasePreparationConfig):
     hosts: tuple[str, ...] | None = None
     context: int = 1048576
     decoder_layers: int | None = None
+    prefill_a16_max_tokens: int = PREFILL_A16_MAX_TOKENS
     draft_snapshot: Path | None = None
     benchmark_selection: object | None = None
 
@@ -183,6 +185,8 @@ class PreparationConfig(BasePreparationConfig):
             raise ValueError("Inkling 2 does not capture prompt scoring graphs")
         if self.decoder_layers is not None and (type(self.decoder_layers) is not int or not 6 <= self.decoder_layers <= 48):
             raise ValueError("decoder layer count must be in [6, 48]")
+        if type(self.prefill_a16_max_tokens) is not int or self.prefill_a16_max_tokens < 0:
+            raise ValueError("Inkling 2 prefill W4A16 token cutoff must be a nonnegative integer")
         if self.drafting and self.decoder_layers not in (None, 48):
             raise ValueError("the bundled DSpark drafter requires all target layers")
         if self.speculative_method not in ("dspark", "dflash2"):
@@ -288,6 +292,7 @@ def preparation_identity_payload(
     draft_head_quantization=None, draft_body_quantization=None, markov_head_quantization=None,
     online_mxfp8=False, online_mxfp8_scope="all", expert_scale_compression=None,
     row_shard_prefill=False, kv_cache_dtype="fp8",
+    prefill_a16_max_tokens=PREFILL_A16_MAX_TOKENS,
 ):
     """Build the canonical Inkling 2 preparation/tuning cache identity payload."""
     payload = {
@@ -317,6 +322,8 @@ def preparation_identity_payload(
         payload["row_shard_prefill"] = True
     if kv_cache_dtype != "fp8":
         payload["kv_cache_dtype"] = kv_cache_dtype
+    if prefill_a16_max_tokens != PREFILL_A16_MAX_TOKENS:
+        payload["prefill_a16_max_tokens"] = prefill_a16_max_tokens
     return payload
 
 
@@ -450,6 +457,7 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
             expert_scale_compression=config.expert_scale_compression,
             row_shard_prefill=config.row_shard_prefill,
             kv_cache_dtype=config.kv_cache_dtype,
+            prefill_a16_max_tokens=config.prefill_a16_max_tokens,
         )
         session = RecordedPreparationSession(compile_workers=config.compile_workers,
             native_dense_activations=config.native_dense_activations, lock_gpu_clocks=config.lock_gpu_clocks,
@@ -488,7 +496,8 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
     )
     decode_storage = Scratch.allocate(model, shard, config.decode_tokens, config.decode_samples, device)
     collectives = dict(runtime=runtime, vocabulary_runtime=vocabulary_runtime, coordinator=coordinator,
-                       vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill)
+                       vision_state=vision_state, examples=examples, row_shard_prefill=config.row_shard_prefill,
+                       prefill_a16_max_tokens=config.prefill_a16_max_tokens)
     speculation = None
     prefill_context_factory = None
     decode_context_factory = None
@@ -537,6 +546,13 @@ def prepare_rank(snapshot, config, *, rank, group, progress=None, core_storage):
                         batch = PreparedBatch(inputs, requests, m, mode=mode, shard=shard, pool=pool,
                             validate_prefill=vision_state.validate_prefill if mode == "prefill" and vision_state else None)
                         ctx_factory = (prefill_context_factory if mode == "prefill" else decode_context_factory) if enabled else None
+                        if ctx_factory is not None and decoder.rows is not None:
+                            ctx_factory = partial(
+                                ctx_factory,
+                                row_shards=decoder.rows,
+                                row_reduce=decoder.row_reduce,
+                                pipelined_row_shards=getattr(decoder, "pipelined_row_shards", False),
+                            )
                         forward = PreparedGeneration(decoder, batch, completion, frame, sequence, runtime=runtime,
                             coordinator=coordinator, session=session, name=name + ".generation", workspace=arena,
                             context_factory=ctx_factory, sample=sample, absorb_context=enabled)
