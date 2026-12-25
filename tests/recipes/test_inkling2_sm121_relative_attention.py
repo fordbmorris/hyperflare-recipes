@@ -37,39 +37,139 @@ def test_native_operator_sm121_and_sm12x_guards(monkeypatch, device_str, cap, ex
 
 @pytest.mark.parametrize("cap,expected", [((12, 0), True), ((12, 1), True), ((10, 3), False)])
 def test_relative_ops_accept_sm12x_only(monkeypatch, cap, expected):
-    monkeypatch.setattr(native_op.torch.cuda, "get_device_capability", lambda _idx: cap)
+    monkeypatch.setattr(native_op.torch.cuda, "get_device_capability", lambda _idx=None: cap)
     monkeypatch.setattr(native_op.torch.cuda, "current_device", lambda: 0)
 
     class _FakeCudaTensor:
-        device = torch.device("cuda:0")
-        dtype = torch.bfloat16
+        def __init__(self, shape, dtype, stride, *, ptr=256, device=None):
+            self.shape = shape
+            self.dtype = dtype
+            self._stride = stride
+            self._ptr = ptr
+            self.device = torch.device("cuda:0") if device is None else device
+            self.ndim = len(shape)
 
-    stub_mod = SimpleNamespace(
-        supports_relative_decode=lambda **_kw: True,
-        supports_relative_prefill=lambda **_kw: True,
+        def stride(self, dim=None):
+            return self._stride if dim is None else self._stride[dim]
+
+        def data_ptr(self):
+            return self._ptr
+
+        def element_size(self):
+            return 2 if self.dtype == torch.bfloat16 else (4 if self.dtype == torch.float32 else 1)
+
+        def is_contiguous(self):
+            return True
+
+    decode_calls = []
+    prefill_calls = []
+
+    class _FakeDecodeMod:
+        @staticmethod
+        def supports(**kwargs):
+            decode_calls.append(kwargs)
+            return True
+
+    class _FakePrefillMod:
+        @staticmethod
+        def supports(**kwargs):
+            prefill_calls.append(kwargs)
+            return True
+
+    monkeypatch.setattr(
+        rel_decode_mod,
+        "load_b12x_symbol",
+        lambda name, *_a: _FakeDecodeMod if name == "b12x.attention.relative_decode" else None,
     )
-    monkeypatch.setattr(rel_decode_mod, "load_b12x_symbol", lambda _name: stub_mod)
-    monkeypatch.setattr(rel_prefill_mod, "load_b12x_symbol", lambda _name: stub_mod)
+    monkeypatch.setattr(
+        rel_prefill_mod,
+        "load_b12x_symbol",
+        lambda name, *_a: _FakePrefillMod if name == "b12x.attention.relative_prefill" else None,
+    )
 
-    q = _FakeCudaTensor()
-    if not expected:
-        assert rel_decode_mod.supports_relative_decode(
-            query=q, key_cache=q, value_cache=q, is_window=True,
-            commit_ring=True, window=1024, rel_extent=1024, max_q_per_req=1,
-        ) is False
-        assert rel_prefill_mod.supports_relative_prefill(
-            query=q, key_cache=q, value_cache=q, gate=q, gated=q, window=-1, rel_extent=64,
-        ) is False
+    dev = torch.device("cuda:0")
+    q_decode = _FakeCudaTensor((4, 24, 128), torch.bfloat16, (24 * 128, 128, 1), device=dev)
+    kv_decode = _FakeCudaTensor((4, 4, 128), torch.bfloat16, (4 * 128, 128, 1), device=dev)
+    kc_ring = _FakeCudaTensor((2, 1152, 4, 128), torch.float8_e4m3fn, (1152 * 4 * 128, 4 * 128, 128, 1), device=dev)
+    bias_decode = _FakeCudaTensor((4, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 1), device=dev)
+    sink_decode = _FakeCudaTensor((4, 24), torch.bfloat16, (24, 1), device=dev)
+
+    q_prefill = _FakeCudaTensor((128, 24, 128), torch.bfloat16, (24 * 128, 128, 1), device=dev)
+    kc_paged = _FakeCudaTensor((4, 128, 4, 128), torch.float8_e4m3fn, (128 * 4 * 128, 4 * 128, 128, 1), device=dev)
+    bias_prefill = _FakeCudaTensor((128, 24, 1024), torch.bfloat16, (24 * 1024, 1024, 1), device=dev)
+    sink_prefill = _FakeCudaTensor((128, 24), torch.bfloat16, (24, 1), device=dev)
+
+    decode_ok = rel_decode_mod.supports_relative_decode(
+        query=q_decode,
+        key_cache=kc_ring,
+        value_cache=kc_ring,
+        is_window=True,
+        commit_ring=True,
+        window=1024,
+        rel_extent=1024,
+        max_q_per_req=1,
+        new_key=kv_decode,
+        new_value=kv_decode,
+        relative_logits=bias_decode,
+        gate=q_decode,
+        sink=sink_decode,
+        gated=q_decode,
+    )
+    prefill_ok = rel_prefill_mod.supports_relative_prefill(
+        query=q_prefill,
+        key_cache=kc_paged,
+        value_cache=kc_paged,
+        relative_logits=bias_prefill,
+        gate=q_prefill,
+        sink=sink_prefill,
+        gated=q_prefill,
+        window=-1,
+        rel_extent=1024,
+    )
+
+    assert decode_ok is expected
+    assert prefill_ok is expected
+    assert native_op.is_sm12x(dev) is expected
+    if expected:
+        assert decode_calls == [
+            {
+                "num_q_heads": 24,
+                "num_kv_heads": 4,
+                "head_dim": 128,
+                "is_window": True,
+                "commit_ring": True,
+                "page_or_window": 1152,
+                "window_left": 1023,
+                "rel_extent": 1024,
+                "max_q_per_req": 1,
+                "device": dev,
+            }
+        ]
+        assert prefill_calls == [
+            {
+                "num_q_heads": 24,
+                "num_kv_heads": 4,
+                "head_dim": 128,
+                "page_size": 128,
+                "rel_extent": 1024,
+                "max_total_q": 128,
+                "window_left": -1,
+                "device": dev,
+            }
+        ]
     else:
-        assert native_op.is_sm12x(q.device) is True
+        assert decode_calls == []
+        assert prefill_calls == []
 
 
 @pytest.mark.parametrize(
     "cap,local,mode,expect_rel_decode,expect_rel_prefill",
     [
-        # SM121 enables relative decode for both local and global layers.
+        # SM121 enables relative decode and verify for both local and global layers.
         ((12, 1), True, "decode", True, False),
         ((12, 1), False, "decode", True, False),
+        ((12, 1), True, "verify", True, False),
+        ((12, 1), False, "verify", True, False),
         # SM121 enables relative prefill for global layers, but keeps local layers on factored PagedForwardKernel.
         ((12, 1), True, "prefill", False, False),
         ((12, 1), False, "prefill", False, True),
@@ -137,8 +237,9 @@ def test_prepared_attention_sm121_local_prefill_stays_on_factored_paged(
     )
 
     heads, kv_heads, dim, hidden, conv_width = 12, 2, 128, 4608, 4
-    tokens = 1 if mode == "decode" else 128
-    extent = 1024 if local else 64
+    tokens = 1 if mode == "decode" else (4 if mode == "verify" else 128)
+    max_q = 1 if mode == "decode" else (4 if mode == "verify" else tokens)
+    extent = 1024
     cols = Columns.of(local, heads, kv_heads, dim, conv_width, separate_inputs=False)
     widths = cols.widths()
     weights = SimpleNamespace(
@@ -171,7 +272,7 @@ def test_prepared_attention_sm121_local_prefill_stays_on_factored_paged(
     metadata = SimpleNamespace(
         positions=torch.zeros((tokens,), dtype=torch.int64),
         lengths=torch.ones((1,), dtype=torch.int32),
-        max_query_tokens=1 if mode == "decode" else tokens,
+        max_query_tokens=max_q,
         slots=torch.zeros((tokens,), dtype=torch.int64),
         page_table=torch.zeros((1, 2), dtype=torch.int32),
         query_starts=torch.tensor([0, tokens], dtype=torch.int32),
@@ -185,3 +286,5 @@ def test_prepared_attention_sm121_local_prefill_stays_on_factored_paged(
     )
     assert op.use_sm120_decode is expect_rel_decode
     assert op.use_sm120_prefill is expect_rel_prefill
+    assert (op.gate is None) is (expect_rel_decode or expect_rel_prefill)
+    assert (op.relative_projection is not None) is (expect_rel_decode or expect_rel_prefill)

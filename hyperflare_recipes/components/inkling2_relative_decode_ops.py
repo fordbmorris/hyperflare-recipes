@@ -289,7 +289,11 @@ class PreparedRelativeDecodeAttention:
                 else:
                     b_sk = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
                     b_sv = torch.zeros((1, 1, self.kv_heads, self.head_dim), dtype=torch.uint8, device=device)
-                b_pt = self.dummy_pt if self.is_window else torch.zeros((batch, 2), dtype=torch.int32, device=device)
+                b_pt = (
+                    self.dummy_pt
+                    if self.is_window
+                    else torch.arange(batch * 2, dtype=torch.int32, device=device).view(batch, 2)
+                )
                 b_sr = (
                     torch.arange(1, batch + 1, dtype=torch.int64, device=device)
                     if self.is_window
